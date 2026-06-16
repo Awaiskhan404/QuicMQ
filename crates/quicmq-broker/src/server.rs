@@ -32,11 +32,16 @@ impl Broker {
     /// the config requests an ephemeral port (`127.0.0.1:0`), as the test
     /// suite does.
     ///
+    /// On startup the existing WAL under `config.wal_dir` is scanned so the
+    /// message-id sequence resumes from one past the highest persisted id rather
+    /// than resetting to `0` and colliding with replayed entries. This is async
+    /// because that scan reads the WAL.
+    ///
     /// # Errors
     ///
-    /// Returns [`BrokerError`] if the TLS certificate cannot be built or the
-    /// socket cannot be bound.
-    pub fn bind(config: BrokerConfig) -> Result<Self, BrokerError> {
+    /// Returns [`BrokerError`] if the TLS certificate cannot be built, the
+    /// socket cannot be bound, or the WAL cannot be scanned.
+    pub async fn bind(config: BrokerConfig) -> Result<Self, BrokerError> {
         let server_config = tls::server_config(&config.certificate)?;
         let endpoint = Endpoint::server(server_config, config.listen_addr).map_err(|source| {
             BrokerError::Bind {
@@ -45,10 +50,14 @@ impl Broker {
             }
         })?;
 
+        // Resume the id sequence from the WAL so ids stay unique across restarts.
+        let start_id = Registry::next_id_from_wal(&config.wal_dir).await?;
+
         let registry = Arc::new(Registry::new(
             config.topic_channel_capacity,
             config.wal_dir.clone(),
             config.max_segment_bytes,
+            start_id,
         ));
         Ok(Self {
             endpoint,

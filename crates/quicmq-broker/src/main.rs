@@ -43,7 +43,9 @@ async fn main() -> anyhow::Result<()> {
     init_tracing(&args.log_level)?;
 
     let config = build_config(&args)?;
-    let broker = Broker::bind(config).context("failed to bind broker")?;
+    let broker = Broker::bind(config)
+        .await
+        .context("failed to bind broker")?;
     let addr = broker
         .local_addr()
         .context("failed to read local address")?;

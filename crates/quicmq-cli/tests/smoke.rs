@@ -35,7 +35,7 @@ fn start_broker() -> (SocketAddr, CancellationToken, std::thread::JoinHandle<()>
             let listen: SocketAddr = "127.0.0.1:0".parse().expect("addr");
             let mut config = BrokerConfig::new(listen);
             config.wal_dir = wal_dir.path().to_path_buf();
-            let broker = Broker::bind(config).expect("broker binds");
+            let broker = Broker::bind(config).await.expect("broker binds");
             let addr = broker.local_addr().expect("local addr");
             let shutdown = broker.shutdown_token();
             // Propagate the external cancel into the broker's own token.

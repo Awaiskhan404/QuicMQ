@@ -74,19 +74,72 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// Creates an empty registry.
+    /// Creates an empty registry whose message-id sequence starts at `start_id`.
     ///
     /// `channel_capacity` is each topic's broadcast capacity; `wal_dir` and
-    /// `max_segment_bytes` configure the per-topic write-ahead logs.
-    pub fn new(channel_capacity: usize, wal_dir: PathBuf, max_segment_bytes: u64) -> Self {
+    /// `max_segment_bytes` configure the per-topic write-ahead logs. `start_id`
+    /// is the first id new publishes will receive — on a fresh broker this is
+    /// `0`, and after a restart it is one past the highest id already in the WAL
+    /// (see [`Registry::next_id_from_wal`]).
+    pub fn new(
+        channel_capacity: usize,
+        wal_dir: PathBuf,
+        max_segment_bytes: u64,
+        start_id: u64,
+    ) -> Self {
         Self {
             topics: DashMap::new(),
-            id_generator: MessageIdGenerator::new(),
+            id_generator: MessageIdGenerator::starting_at(start_id),
             channel_capacity,
             wal_dir,
             max_segment_bytes,
             next_subscriber_id: AtomicU64::new(0),
         }
+    }
+
+    /// Scans every existing topic WAL under `wal_dir` and returns the message id
+    /// the broker should assign next: one past the global highest persisted id,
+    /// or `0` if no WAL exists yet.
+    ///
+    /// Called once at startup so the monotonic id sequence resumes after a
+    /// restart instead of resetting to `0` and colliding with replayed entries.
+    /// Each topic's highest id is found by reading only its last segment, so the
+    /// scan does not read the whole log.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BrokerError`] if `wal_dir` cannot be read or a topic's last
+    /// segment is unreadable or corrupt.
+    pub async fn next_id_from_wal(wal_dir: &Path) -> Result<u64, BrokerError> {
+        // No WAL root yet: a brand-new broker starts its ids at 0.
+        let mut entries = match tokio::fs::read_dir(wal_dir).await {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(WalError::from(e).into()),
+        };
+
+        let mut highest: Option<MessageId> = None;
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|e| BrokerError::from(WalError::from(e)))?
+        {
+            // Each subdirectory of wal_dir is one topic's WAL.
+            let path = entry.path();
+            if !tokio::fs::metadata(&path)
+                .await
+                .map(|m| m.is_dir())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if let Some(id) = WalReader::highest_id(&path).await? {
+                highest = Some(highest.map_or(id, |h| h.max(id)));
+            }
+        }
+
+        // One past the highest existing id, or 0 when the WAL holds nothing.
+        Ok(highest.map_or(0, |id| id.as_u64() + 1))
     }
 
     /// Returns the per-topic WAL subdirectory for `topic`.
@@ -246,7 +299,7 @@ mod tests {
     }
 
     fn registry(dir: &TempDir) -> Registry {
-        Registry::new(16, dir.path().to_path_buf(), 64 * 1024 * 1024)
+        Registry::new(16, dir.path().to_path_buf(), 64 * 1024 * 1024, 0)
     }
 
     #[tokio::test]

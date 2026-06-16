@@ -28,21 +28,21 @@ struct TestBroker {
 impl TestBroker {
     /// Starts a broker on `127.0.0.1:0` with default Phase 1 limits and a
     /// throwaway WAL directory.
-    fn start() -> Self {
-        Self::start_with(|c| c)
+    async fn start() -> Self {
+        Self::start_with(|c| c).await
     }
 
     /// Starts a broker, letting the caller adjust the config first.
     ///
     /// The WAL directory defaults to a fresh temp dir; an adjuster may override
     /// it (for example to share a directory across a restart).
-    fn start_with(adjust: impl FnOnce(BrokerConfig) -> BrokerConfig) -> Self {
+    async fn start_with(adjust: impl FnOnce(BrokerConfig) -> BrokerConfig) -> Self {
         let wal_dir = Arc::new(tempfile::tempdir().expect("temp wal dir"));
-        Self::start_in(wal_dir, adjust)
+        Self::start_in(wal_dir, adjust).await
     }
 
     /// Starts a broker writing to an existing (shared) WAL directory.
-    fn start_in(
+    async fn start_in(
         wal_dir: Arc<tempfile::TempDir>,
         adjust: impl FnOnce(BrokerConfig) -> BrokerConfig,
     ) -> Self {
@@ -50,7 +50,7 @@ impl TestBroker {
         let mut config = BrokerConfig::new(addr);
         config.wal_dir = wal_dir.path().to_path_buf();
         let config = adjust(config);
-        let broker = Broker::bind(config).expect("broker binds");
+        let broker = Broker::bind(config).await.expect("broker binds");
         let addr = broker.local_addr().expect("local addr");
         let shutdown = broker.shutdown_token();
         let handle = tokio::spawn(async move {
@@ -82,7 +82,7 @@ impl TestBroker {
     async fn restart(self) -> Self {
         let wal_dir = Arc::clone(&self.wal_dir);
         self.shutdown().await;
-        Self::start_in(wal_dir, |c| c)
+        Self::start_in(wal_dir, |c| c).await
     }
 
     /// Signals shutdown and waits for the broker task to finish.
@@ -107,14 +107,14 @@ async fn next_within(sub: &mut quicmq_client::Subscriber) -> quicmq_core::Messag
 
 #[tokio::test]
 async fn client_can_connect_to_broker() {
-    let broker = TestBroker::start();
+    let broker = TestBroker::start().await;
     let _client = broker.connect().await;
     broker.shutdown().await;
 }
 
 #[tokio::test]
 async fn client_can_publish_message() {
-    let broker = TestBroker::start();
+    let broker = TestBroker::start().await;
     let client = broker.connect().await;
     client
         .publish(topic("orders"), Bytes::from_static(b"hi"))
@@ -125,7 +125,7 @@ async fn client_can_publish_message() {
 
 #[tokio::test]
 async fn client_receives_message_after_subscribing() {
-    let broker = TestBroker::start();
+    let broker = TestBroker::start().await;
     // Subscribe and publish over the *same* connection. The Phase 1 single
     // ordered stream guarantees the broker processes SUBSCRIBE before the
     // PUBLISH that follows it, so the first published message is delivered with
@@ -146,7 +146,7 @@ async fn client_receives_message_after_subscribing() {
 
 #[tokio::test]
 async fn subscriber_receives_all_published_messages_in_order() {
-    let broker = TestBroker::start();
+    let broker = TestBroker::start().await;
     let publisher = broker.connect().await;
     let subscriber_client = broker.connect().await;
     let mut sub = subscriber_client
@@ -177,7 +177,7 @@ async fn subscriber_receives_all_published_messages_in_order() {
 
 #[tokio::test]
 async fn multiple_subscribers_all_receive_same_message() {
-    let broker = TestBroker::start();
+    let broker = TestBroker::start().await;
     let publisher = broker.connect().await;
     let client_a = broker.connect().await;
     let client_b = broker.connect().await;
@@ -216,7 +216,7 @@ async fn multiple_subscribers_all_receive_same_message() {
 
 #[tokio::test]
 async fn publish_to_topic_a_does_not_deliver_to_subscriber_on_topic_b() {
-    let broker = TestBroker::start();
+    let broker = TestBroker::start().await;
     let publisher = broker.connect().await;
     let subscriber_client = broker.connect().await;
     let mut sub_b = subscriber_client
@@ -254,7 +254,7 @@ async fn publish_to_topic_a_does_not_deliver_to_subscriber_on_topic_b() {
 
 #[tokio::test]
 async fn subscriber_on_two_topics_receives_from_both() {
-    let broker = TestBroker::start();
+    let broker = TestBroker::start().await;
     let publisher = broker.connect().await;
     let client = broker.connect().await;
 
@@ -300,7 +300,7 @@ async fn subscriber_on_two_topics_receives_from_both() {
 
 #[tokio::test]
 async fn broker_handles_client_disconnect_without_panic() {
-    let broker = TestBroker::start();
+    let broker = TestBroker::start().await;
     {
         let client = broker.connect().await;
         client
@@ -326,7 +326,7 @@ async fn broker_handles_client_disconnect_without_panic() {
 
 #[tokio::test]
 async fn broker_handles_publish_to_topic_with_no_subscribers() {
-    let broker = TestBroker::start();
+    let broker = TestBroker::start().await;
     let client = broker.connect().await;
     // No subscribers: this must succeed and not error or panic.
     client
@@ -349,7 +349,7 @@ async fn broker_handles_publish_to_topic_with_no_subscribers() {
 
 #[tokio::test]
 async fn client_reconnect_after_disconnect() {
-    let broker = TestBroker::start();
+    let broker = TestBroker::start().await;
     {
         let client = broker.connect().await;
         client
@@ -373,7 +373,7 @@ async fn client_reconnect_after_disconnect() {
 
 #[tokio::test]
 async fn broker_shutdown_signals_clients_cleanly() {
-    let broker = TestBroker::start();
+    let broker = TestBroker::start().await;
     let client = broker.connect().await;
     let mut sub = client.subscribe(topic("orders")).await.expect("subscribe");
 
@@ -388,7 +388,7 @@ async fn broker_shutdown_signals_clients_cleanly() {
 
 #[tokio::test]
 async fn large_payload_at_limit_is_accepted() {
-    let broker = TestBroker::start();
+    let broker = TestBroker::start().await;
     let publisher = broker.connect().await;
     let subscriber_client = broker.connect().await;
     let mut sub = subscriber_client
@@ -424,7 +424,8 @@ async fn payload_exceeding_limit_returns_error_frame() {
     let broker = TestBroker::start_with(|mut c| {
         c.max_payload_bytes = 1024;
         c
-    });
+    })
+    .await;
     let client = broker.connect().await;
 
     let oversized = Bytes::from(vec![0u8; 2048]);
@@ -446,7 +447,7 @@ async fn invalid_topic_name_returns_error_frame() {
     // The client validates topic names too, so we drive the broker directly
     // with a raw frame carrying an invalid topic. We hand-encode a SUBSCRIBE
     // frame with a topic the decoder will reject.
-    let broker = TestBroker::start();
+    let broker = TestBroker::start().await;
 
     // A valid client connection; then we send malformed bytes over a fresh
     // stream by constructing the frame at the wire level.
@@ -458,7 +459,7 @@ async fn invalid_topic_name_returns_error_frame() {
 
 #[tokio::test]
 async fn unknown_frame_type_returns_error_frame() {
-    let broker = TestBroker::start();
+    let broker = TestBroker::start().await;
     // length 0, an unknown type byte 0x7F.
     let raw = vec![0, 0, 0, 0, 0x7F];
     let error = send_raw_and_read_error(broker.addr, raw).await;
@@ -597,7 +598,7 @@ async fn read_wal(wal_root: &std::path::Path, topic: &str) -> Vec<quicmq_core::M
 
 #[tokio::test]
 async fn messages_are_written_to_wal_on_publish() {
-    let broker = TestBroker::start();
+    let broker = TestBroker::start().await;
     let client = broker.connect().await;
 
     client
@@ -620,7 +621,7 @@ async fn subscriber_receives_message_on_dedicated_topic_stream() {
     // The high-level client transparently reads the dedicated uni stream, so a
     // successful delivery here exercises that path. The independence of those
     // streams is asserted separately in the next test at the raw QUIC level.
-    let broker = TestBroker::start();
+    let broker = TestBroker::start().await;
     let client = broker.connect().await;
     let mut sub = client.subscribe(topic("orders")).await.expect("subscribe");
 
@@ -639,7 +640,7 @@ async fn two_topics_use_two_independent_streams() {
     // Drive the broker at the raw QUIC level so we can observe stream creation
     // directly: subscribing to two topics must cause the broker to open two
     // separate unidirectional streams, each carrying that topic's deliveries.
-    let broker = TestBroker::start();
+    let broker = TestBroker::start().await;
     let endpoint = raw_endpoint();
     let conn = endpoint
         .connect(broker.addr, "localhost")
@@ -701,7 +702,7 @@ async fn two_topics_use_two_independent_streams() {
 
 #[tokio::test]
 async fn client_can_request_replay_from_offset() {
-    let broker = TestBroker::start();
+    let broker = TestBroker::start().await;
     let publisher = broker.connect().await;
 
     // Publish three messages; ids 0,1,2 on this fresh broker.
@@ -741,7 +742,7 @@ async fn client_can_request_replay_from_offset() {
 
 #[tokio::test]
 async fn replay_delivers_only_messages_at_or_after_offset() {
-    let broker = TestBroker::start();
+    let broker = TestBroker::start().await;
     let publisher = broker.connect().await;
     for body in [b"m0".as_slice(), b"m1", b"m2", b"m3"] {
         publisher
@@ -773,7 +774,7 @@ async fn replay_delivers_only_messages_at_or_after_offset() {
 
 #[tokio::test]
 async fn ack_is_accepted_without_error() {
-    let broker = TestBroker::start();
+    let broker = TestBroker::start().await;
     let client = broker.connect().await;
     let mut sub = client.subscribe(topic("orders")).await.expect("subscribe");
 
@@ -803,7 +804,7 @@ async fn ack_is_accepted_without_error() {
 
 #[tokio::test]
 async fn broker_restarts_and_wal_data_survives() {
-    let broker = TestBroker::start();
+    let broker = TestBroker::start().await;
     let publisher = broker.connect().await;
     for body in [b"p0".as_slice(), b"p1", b"p2"] {
         publisher
@@ -845,8 +846,48 @@ async fn broker_restarts_and_wal_data_survives() {
 }
 
 #[tokio::test]
+async fn broker_message_ids_continue_from_wal_after_restart() {
+    let broker = TestBroker::start().await;
+    let publisher = broker.connect().await;
+
+    // Three messages get ids 0, 1, 2 on a fresh broker.
+    for body in [b"a".as_slice(), b"b", b"c"] {
+        publisher
+            .publish(topic("orders"), Bytes::copy_from_slice(body))
+            .await
+            .expect("publish");
+    }
+    publisher.flush().await.expect("flush");
+    drop(publisher);
+
+    // Restart over the same WAL; the id sequence must resume past the highest
+    // persisted id rather than resetting to 0.
+    let broker = broker.restart().await;
+
+    let consumer = broker.connect().await;
+    let mut sub = consumer
+        .subscribe(topic("orders"))
+        .await
+        .expect("subscribe");
+    let publisher = broker.connect().await;
+    publisher
+        .publish(topic("orders"), Bytes::from_static(b"after-restart"))
+        .await
+        .expect("publish");
+
+    let message = next_within(&mut sub).await;
+    assert_eq!(
+        message.id,
+        quicmq_core::MessageId(3),
+        "id must continue from the WAL, not reset to 0"
+    );
+    assert_eq!(message.payload, Bytes::from_static(b"after-restart"));
+    broker.shutdown().await;
+}
+
+#[tokio::test]
 async fn slow_subscriber_on_topic_a_does_not_delay_subscriber_on_topic_b() {
-    let broker = TestBroker::start();
+    let broker = TestBroker::start().await;
     let publisher = broker.connect().await;
 
     // A consumer subscribed to A but which never reads it (slow/stalled), and a
