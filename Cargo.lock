@@ -572,10 +572,13 @@ name = "quicmq-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "clap",
+ "quicmq-broker",
  "quicmq-client",
  "quicmq-core",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
 ]

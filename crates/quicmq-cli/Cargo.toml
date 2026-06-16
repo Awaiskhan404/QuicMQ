@@ -12,7 +12,13 @@ path = "src/main.rs"
 quicmq-core = { workspace = true }
 quicmq-client = { workspace = true }
 tokio = { workspace = true }
+bytes = { workspace = true }
 clap = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+quicmq-broker = { path = "../quicmq-broker" }
+tokio = { workspace = true }
+tokio-util = { workspace = true }

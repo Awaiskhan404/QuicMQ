@@ -1,0 +1,132 @@
+//! Smoke tests for the `quicmq` CLI binary.
+//!
+//! These start an in-process broker on a random port and drive the compiled
+//! `quicmq` binary as a subprocess, asserting on its exit status and stdout.
+//! Synchronization is by reading the child's stdout, never by sleeping.
+
+use std::io::{BufRead, BufReader};
+use std::net::SocketAddr;
+use std::process::{Command, Stdio};
+
+use quicmq_broker::{Broker, BrokerConfig};
+use tokio_util::sync::CancellationToken;
+
+/// Path to the compiled `quicmq` binary, provided by Cargo for integration
+/// tests of this crate.
+const BIN: &str = env!("CARGO_BIN_EXE_quicmq");
+
+/// Starts a broker on a random port and returns its address plus a shutdown
+/// token. The broker runs on its own multi-thread runtime in a dedicated
+/// thread so the synchronous test body can drive subprocesses freely.
+fn start_broker() -> (SocketAddr, CancellationToken, std::thread::JoinHandle<()>) {
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    let cancel = CancellationToken::new();
+    let cancel_for_thread = cancel.clone();
+
+    let handle = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime builds");
+        runtime.block_on(async move {
+            let listen: SocketAddr = "127.0.0.1:0".parse().expect("addr");
+            let broker = Broker::bind(BrokerConfig::new(listen)).expect("broker binds");
+            let addr = broker.local_addr().expect("local addr");
+            let shutdown = broker.shutdown_token();
+            // Propagate the external cancel into the broker's own token.
+            tokio::spawn(async move {
+                cancel_for_thread.cancelled().await;
+                shutdown.cancel();
+            });
+            addr_tx.send(addr).expect("send addr");
+            broker.run().await.expect("broker runs");
+        });
+    });
+
+    let addr = addr_rx.recv().expect("broker reports its address");
+    (addr, cancel, handle)
+}
+
+#[test]
+fn cli_pub_exits_zero_on_success() {
+    let (addr, cancel, broker_thread) = start_broker();
+
+    let status = Command::new(BIN)
+        .args([
+            "--addr",
+            &addr.to_string(),
+            "pub",
+            "orders",
+            "hello from cli",
+        ])
+        .status()
+        .expect("spawn quicmq pub");
+
+    assert!(status.success(), "quicmq pub should exit zero");
+
+    cancel.cancel();
+    broker_thread.join().expect("broker thread joins");
+}
+
+#[test]
+fn cli_sub_receives_message_published_concurrently() {
+    let (addr, cancel, broker_thread) = start_broker();
+
+    // Start the subscriber subprocess and capture its stdout.
+    let mut sub = Command::new(BIN)
+        .args(["--addr", &addr.to_string(), "sub", "orders"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn quicmq sub");
+
+    // Forward the subscriber's stdout lines over a channel so the main thread
+    // can publish and poll for output without blocking on a line that a
+    // not-yet-registered subscription would never produce.
+    let stdout = sub.stdout.take().expect("child stdout");
+    let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            // A closed receiver means the test is done; stop forwarding.
+            if line_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    // The broker only delivers to subscriptions present at publish time, and we
+    // can't observe the subscriber's registration directly across a process
+    // boundary. So publish repeatedly until a delivery shows up on stdout. Each
+    // `pub` invocation blocks until the broker acknowledges it (via flush), so
+    // there is no sleep — just a bounded retry against the registration race.
+    let mut received: Option<String> = None;
+    for attempt in 0..100 {
+        let payload = format!("msg-{attempt}");
+        let status = Command::new(BIN)
+            .args(["--addr", &addr.to_string(), "pub", "orders", &payload])
+            .stdout(Stdio::null())
+            .status()
+            .expect("spawn quicmq pub");
+        assert!(status.success(), "publish should succeed");
+
+        // Drain any lines that have arrived; a short recv timeout bounds each
+        // wait so a missed early publish doesn't stall the loop.
+        if let Ok(line) = line_rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            received = Some(line);
+            break;
+        }
+    }
+
+    let line = received.expect("subscriber printed a delivered message");
+    assert!(
+        line.contains("orders") && line.contains("msg-"),
+        "unexpected subscriber output: {line:?}"
+    );
+
+    let _ = sub.kill();
+    let _ = sub.wait();
+    drop(line_rx);
+    let _ = reader.join();
+    cancel.cancel();
+    broker_thread.join().expect("broker thread joins");
+}
