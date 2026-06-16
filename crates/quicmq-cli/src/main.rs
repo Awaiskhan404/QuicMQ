@@ -1,8 +1,9 @@
 //! `quicmq` — a command-line pub/sub tool for a quicmq broker.
 //!
 //! ```text
-//! quicmq pub <topic> <message>   publish a message and exit
-//! quicmq sub <topic>             subscribe and print messages until interrupted
+//! quicmq pub <topic> <message>     publish a message and exit
+//! quicmq sub <topic>               subscribe and print messages until interrupted
+//! quicmq sub <topic> --replay <id> replay WAL history from <id>, then live
 //! ```
 //!
 //! `--addr` selects the broker, defaulting to `127.0.0.1:4242`. For local
@@ -14,7 +15,7 @@ use anyhow::Context;
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
 use quicmq_client::{ClientConfig, QuicMQClient};
-use quicmq_core::TopicName;
+use quicmq_core::{MessageId, TopicName};
 
 /// Command-line publisher and subscriber for quicmq.
 #[derive(Parser, Debug)]
@@ -42,6 +43,12 @@ enum Command {
     Sub {
         /// The topic to subscribe to.
         topic: String,
+        /// Replay WAL history from this message id before live delivery begins.
+        ///
+        /// When omitted, only messages published after subscribing are
+        /// delivered. `--replay 0` replays the topic's entire history first.
+        #[arg(long, value_name = "id")]
+        replay: Option<u64>,
     },
 }
 
@@ -61,7 +68,7 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command {
         Command::Pub { topic, message } => publish(cli.addr, topic, message).await,
-        Command::Sub { topic } => subscribe(cli.addr, topic).await,
+        Command::Sub { topic, replay } => subscribe(cli.addr, topic, replay).await,
     }
 }
 
@@ -92,13 +99,27 @@ async fn publish(addr: SocketAddr, topic: String, message: String) -> anyhow::Re
 }
 
 /// Subscribes to a topic and prints each delivered message until interrupted.
-async fn subscribe(addr: SocketAddr, topic: String) -> anyhow::Result<()> {
+///
+/// When `replay` is `Some(offset)`, a `REPLAY` is requested after subscribing so
+/// the broker streams WAL history from `offset` ahead of live delivery; replayed
+/// and live messages arrive on the same subscription.
+async fn subscribe(addr: SocketAddr, topic: String, replay: Option<u64>) -> anyhow::Result<()> {
     let topic = TopicName::new(&topic).with_context(|| format!("invalid topic {topic:?}"))?;
     let client = connect(addr).await?;
     let mut subscriber = client
         .subscribe(topic.clone())
         .await
         .context("failed to subscribe")?;
+
+    // Request history before consuming live messages. Subscribe must come first
+    // so the topic's delivery stream exists for replayed messages to arrive on.
+    if let Some(offset) = replay {
+        client
+            .replay(topic.clone(), MessageId(offset))
+            .await
+            .context("failed to request replay")?;
+        eprintln!("requested replay of {topic} from id {offset}");
+    }
 
     eprintln!("subscribed to {topic}; waiting for messages (Ctrl-C to stop)");
 
