@@ -99,6 +99,7 @@ impl WalReader {
     ///
     /// The outer `Result` is `Ok` once the stream is constructed; per-entry
     /// I/O and corruption errors are reported as `Err` items of the stream.
+    #[tracing::instrument(name = "WalReader::read_from", skip(self), fields(from_id = from.as_u64()))]
     pub async fn read_from(
         &mut self,
         from: MessageId,

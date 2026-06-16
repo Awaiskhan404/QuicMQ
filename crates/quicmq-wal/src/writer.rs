@@ -78,18 +78,34 @@ impl WalWriter {
     /// # Errors
     ///
     /// Returns [`WalError::Io`] if the write or a rotation fails.
+    #[tracing::instrument(
+        name = "WalWriter::append",
+        skip(self, msg),
+        fields(segment_id = self.active_id, msg_id = msg.id.as_u64())
+    )]
     pub async fn append(&mut self, msg: &Message) -> Result<(), WalError> {
+        let started = std::time::Instant::now();
+
         // Rotate when the active segment has reached its limit and already holds
         // at least one entry. The `active_len > 0` guard ensures an entry larger
         // than `max_segment_bytes` still gets written (to its own segment)
         // rather than rotating forever.
         if self.active_len >= self.max_segment_bytes && self.active_len > 0 {
             self.rotate().await?;
+            // The span's `segment_id` was recorded before rotation; correct it to
+            // the segment this entry actually lands in.
+            tracing::Span::current().record("segment_id", self.active_id);
         }
 
         let bytes = encode_entry(msg);
         self.file.write_all(&bytes).await?;
         self.active_len += bytes.len() as u64;
+
+        // Observability: time per append and the current segment count. The
+        // count is `active_id + 1` because segment ids are zero-based and
+        // monotonic, so the active id equals the number of prior segments.
+        metrics::histogram!("wal_append_duration_seconds").record(started.elapsed().as_secs_f64());
+        metrics::gauge!("wal_segment_count").set((self.active_id + 1) as f64);
         Ok(())
     }
 
