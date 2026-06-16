@@ -194,17 +194,58 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push multi-arch image
-        uses: docker/build-push-action@v6
+      # Pull the binaries already built by build-binaries instead of compiling
+      # Rust inside the image (which took 21+ minutes).
+      - name: Download amd64 binary artifact
+        uses: actions/download-artifact@v4
         with:
-          context: .
-          file: docker/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ghcr.io/awaiskhan404/quicmq:latest
-            ghcr.io/awaiskhan404/quicmq:${{ github.ref_name }}
-            ghcr.io/awaiskhan404/quicmq:${{ github.ref_name }}-amd64
+          name: quicmq-linux-x86_64
+          path: artifacts/amd64
+
+      - name: Download arm64 binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: quicmq-linux-aarch64
+          path: artifacts/arm64
+
+      - name: Extract binaries
+        run: |
+          mkdir -p docker-context/linux-amd64
+          mkdir -p docker-context/linux-arm64
+          tar -xzf artifacts/amd64/quicmq-linux-x86_64.tar.gz -C docker-context/linux-amd64
+          tar -xzf artifacts/arm64/quicmq-linux-aarch64.tar.gz -C docker-context/linux-arm64
+
+      - name: Build and push amd64
+        run: |
+          cp docker-context/linux-amd64/quicmq-broker .
+          cp docker-context/linux-amd64/quicmq .
+          docker buildx build \
+            --platform linux/amd64 \
+            --push \
+            -t ghcr.io/awaiskhan404/quicmq:${{ github.ref_name }}-amd64 \
+            -f docker/Dockerfile \
+            .
+          rm quicmq-broker quicmq
+
+      - name: Build and push arm64
+        run: |
+          cp docker-context/linux-arm64/quicmq-broker .
+          cp docker-context/linux-arm64/quicmq .
+          docker buildx build \
+            --platform linux/arm64 \
+            --push \
+            -t ghcr.io/awaiskhan404/quicmq:${{ github.ref_name }}-arm64 \
+            -f docker/Dockerfile \
+            .
+          rm quicmq-broker quicmq
+
+      - name: Create and push manifest
+        run: |
+          docker buildx imagetools create \
+            -t ghcr.io/awaiskhan404/quicmq:${{ github.ref_name }} \
+            -t ghcr.io/awaiskhan404/quicmq:latest \
+            ghcr.io/awaiskhan404/quicmq:${{ github.ref_name }}-amd64 \
+            ghcr.io/awaiskhan404/quicmq:${{ github.ref_name }}-arm64
 
   # ---------------------------------------------------------------------------
   # Job 4 — create the GitHub Release with all artifacts.
