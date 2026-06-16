@@ -1,0 +1,21 @@
+[package]
+name = "quicmq-wal"
+version = "0.1.0"
+edition = "2021"
+description = "Append-only write-ahead log for quicmq message durability"
+
+[lib]
+name = "quicmq_wal"
+path = "src/lib.rs"
+
+[dependencies]
+quicmq-core = { workspace = true }
+tokio = { workspace = true }
+bytes = { workspace = true }
+crc32fast = { workspace = true }
+futures = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

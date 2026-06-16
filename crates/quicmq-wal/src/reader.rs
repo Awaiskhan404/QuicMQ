@@ -1,0 +1,124 @@
+//! The [`WalReader`]: streams entries across all segments from an offset.
+
+use std::path::{Path, PathBuf};
+
+use futures::stream::{self, Stream};
+use quicmq_core::{Message, MessageId};
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, BufReader};
+
+use crate::entry::{decode_entry, Decoded};
+use crate::error::WalError;
+use crate::segment::{scan_segments, segment_path, SegmentId};
+
+/// Reads entries back from the write-ahead log.
+///
+/// A reader is opened against a directory and snapshots the set of segments
+/// present at open time. [`read_from`](WalReader::read_from) produces an async
+/// [`Stream`] of every message with id `>= from`, in ascending publish order
+/// across all segments.
+pub struct WalReader {
+    dir: PathBuf,
+    /// Segment ids present at open time, ascending.
+    segments: Vec<SegmentId>,
+}
+
+impl WalReader {
+    /// Opens a reader over the WAL directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalError`] if the directory cannot be scanned or a segment
+    /// name is malformed.
+    pub async fn open(dir: &Path) -> Result<Self, WalError> {
+        let segments = scan_segments(dir).await?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            segments,
+        })
+    }
+
+    /// Streams every entry whose message id is `>= from`, in order.
+    ///
+    /// Entries are read segment by segment in ascending id order. Within the
+    /// stream, the first segments may be fully skipped and individual entries
+    /// below `from` are filtered out, so the consumer sees only the requested
+    /// suffix of the log. A request for an offset beyond the last written
+    /// message yields an empty stream.
+    ///
+    /// The returned stream item is `Result<Message, WalError>`: a corrupt entry
+    /// surfaces as an `Err` item and ends iteration, rather than being silently
+    /// dropped.
+    ///
+    /// # Errors
+    ///
+    /// The outer `Result` is `Ok` once the stream is constructed; per-entry
+    /// I/O and corruption errors are reported as `Err` items of the stream.
+    pub async fn read_from(
+        &mut self,
+        from: MessageId,
+    ) -> Result<impl Stream<Item = Result<Message, WalError>>, WalError> {
+        // The stream walks the segment list, reading one segment's entries at a
+        // time and emitting those with id >= from. State threaded through
+        // `try_unfold` is the work queue: remaining segments and a buffer of
+        // entries already decoded from the current segment.
+        let state = StreamState {
+            dir: self.dir.clone(),
+            segments: self.segments.clone().into_iter(),
+            pending: Vec::new().into_iter(),
+            from,
+        };
+
+        Ok(stream::try_unfold(state, |mut state| async move {
+            loop {
+                // Drain any entries already decoded from the current segment.
+                if let Some(message) = state.pending.next() {
+                    return Ok(Some((message, state)));
+                }
+                // Otherwise load the next segment, decode and filter it.
+                match state.segments.next() {
+                    Some(id) => {
+                        let path = segment_path(&state.dir, id);
+                        let messages = read_segment_from(&path, state.from).await?;
+                        state.pending = messages.into_iter();
+                        // Loop back to emit from the freshly loaded segment.
+                    }
+                    // No more segments: the stream is exhausted.
+                    None => return Ok(None),
+                }
+            }
+        }))
+    }
+}
+
+/// Internal state threaded through the reader's `try_unfold` stream.
+struct StreamState {
+    dir: PathBuf,
+    segments: std::vec::IntoIter<SegmentId>,
+    pending: std::vec::IntoIter<Message>,
+    from: MessageId,
+}
+
+/// Reads one segment fully into memory and returns its entries with id `>= from`.
+///
+/// Entries are decoded sequentially; a trailing partial entry (a write that did
+/// not complete before a crash) is treated as a clean end of segment, while a
+/// complete-but-corrupt entry surfaces as a [`WalError::CorruptEntry`].
+async fn read_segment_from(path: &Path, from: MessageId) -> Result<Vec<Message>, WalError> {
+    let file = File::open(path).await?;
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    reader.read_to_end(&mut buf).await?;
+
+    let mut messages = Vec::new();
+    let mut offset = 0usize;
+    // Decode entries until the tail no longer holds a complete one. A partial
+    // trailing entry (an interrupted write) is the normal end of a segment.
+    while let Decoded::Entry { message, consumed } = decode_entry(&buf[offset..], offset as u64)? {
+        if message.id >= from {
+            messages.push(message);
+        }
+        offset += consumed;
+    }
+    Ok(messages)
+}

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/quicmq-core",
+    "crates/quicmq-wal",
     "crates/quicmq-broker",
     "crates/quicmq-client",
     "crates/quicmq-cli",
@@ -21,7 +22,11 @@ serde       = { version = "1", features = ["derive"] }
 tokio-util  = { version = "0.7", features = ["codec", "rt"] }
 rcgen       = "0.13"
 clap        = { version = "4", features = ["derive"] }
+crc32fast   = "1"
+futures     = "0.3"
+tempfile    = "3"
 
 # Internal crates
 quicmq-core   = { path = "crates/quicmq-core" }
+quicmq-wal    = { path = "crates/quicmq-wal" }
 quicmq-client = { path = "crates/quicmq-client" }

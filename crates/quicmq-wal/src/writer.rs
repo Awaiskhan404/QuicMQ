@@ -1,0 +1,126 @@
+//! The [`WalWriter`]: appends entries to the active segment, rotating on size.
+
+use std::path::PathBuf;
+
+use quicmq_core::Message;
+use tokio::fs::{File, OpenOptions};
+use tokio::io::{AsyncWriteExt, BufWriter};
+use tracing::debug;
+
+use crate::config::WalConfig;
+use crate::entry::encode_entry;
+use crate::error::WalError;
+use crate::segment::{scan_segments, segment_path, SegmentId};
+
+/// Appends messages to the write-ahead log.
+///
+/// A writer owns exactly one open segment file at a time — the active segment.
+/// Each [`append`](WalWriter::append) writes one entry; when the active segment
+/// would exceed `max_segment_bytes` the writer rotates to a fresh segment with
+/// the next id before writing.
+///
+/// Writes pass through a [`BufWriter`] for efficiency. The OS buffer is *not*
+/// guaranteed durable until [`flush`](WalWriter::flush) is called, which the
+/// broker does after every append in Phase 2.
+pub struct WalWriter {
+    dir: PathBuf,
+    max_segment_bytes: u64,
+    /// The id of the segment currently being written.
+    active_id: SegmentId,
+    /// Buffered handle to the active segment, opened for append.
+    file: BufWriter<File>,
+    /// Bytes written to the active segment so far, used for rotation decisions.
+    active_len: u64,
+}
+
+impl WalWriter {
+    /// Opens a writer over the configured directory.
+    ///
+    /// If the directory already contains segments, writing continues by
+    /// appending to the latest one (highest id). Otherwise segment
+    /// `0000000000000000.wal` is created. The directory itself is created if it
+    /// does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalError`] if the directory cannot be created or scanned, a
+    /// segment name is malformed, or the segment file cannot be opened.
+    pub async fn open(config: WalConfig) -> Result<Self, WalError> {
+        let existing = scan_segments(&config.dir).await?;
+        let active_id = existing.last().copied().unwrap_or(0);
+        let path = segment_path(&config.dir, active_id);
+
+        // Append mode so an existing segment is continued rather than truncated.
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .await?;
+        let active_len = file.metadata().await?.len();
+        debug!(?path, active_id, active_len, "wal writer opened");
+
+        Ok(Self {
+            dir: config.dir,
+            max_segment_bytes: config.max_segment_bytes,
+            active_id,
+            file: BufWriter::new(file),
+            active_len,
+        })
+    }
+
+    /// Appends `msg` as a single entry, rotating first if the active segment is
+    /// already at or beyond its size limit.
+    ///
+    /// Rotation happens *before* the write when the current segment has reached
+    /// the limit, so each entry lands wholly within one segment and is never
+    /// split across a boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalError::Io`] if the write or a rotation fails.
+    pub async fn append(&mut self, msg: &Message) -> Result<(), WalError> {
+        // Rotate when the active segment has reached its limit and already holds
+        // at least one entry. The `active_len > 0` guard ensures an entry larger
+        // than `max_segment_bytes` still gets written (to its own segment)
+        // rather than rotating forever.
+        if self.active_len >= self.max_segment_bytes && self.active_len > 0 {
+            self.rotate().await?;
+        }
+
+        let bytes = encode_entry(msg);
+        self.file.write_all(&bytes).await?;
+        self.active_len += bytes.len() as u64;
+        Ok(())
+    }
+
+    /// Flushes buffered writes through to the operating system.
+    ///
+    /// After this returns the bytes have left the in-process buffer; the broker
+    /// calls it after each append for simple, correct durability semantics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalError::Io`] if the underlying flush fails.
+    pub async fn flush(&mut self) -> Result<(), WalError> {
+        self.file.flush().await?;
+        Ok(())
+    }
+
+    /// Closes the active segment and opens the next one.
+    async fn rotate(&mut self) -> Result<(), WalError> {
+        // Flush the segment we are leaving so nothing is lost at the boundary.
+        self.file.flush().await?;
+        let next_id = self.active_id + 1;
+        let path = segment_path(&self.dir, next_id);
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .await?;
+        debug!(?path, next_id, "wal rotated to new segment");
+        self.active_id = next_id;
+        self.file = BufWriter::new(file);
+        self.active_len = 0;
+        Ok(())
+    }
+}
