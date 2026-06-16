@@ -11,6 +11,7 @@ tokio-util = { workspace = true }
 quinn = { workspace = true }
 rustls = { workspace = true }
 rcgen = { workspace = true }
+rustls-pemfile = "2"
 bytes = { workspace = true }
 dashmap = { workspace = true }
 thiserror = { workspace = true }
@@ -18,4 +19,6 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 quicmq-client = { workspace = true }
+quinn = { workspace = true }
+rustls = { workspace = true }
 tracing-subscriber = { workspace = true }

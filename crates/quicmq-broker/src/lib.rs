@@ -1,2 +1,19 @@
 #![deny(clippy::all)]
 //! QUIC pub/sub broker for quicmq.
+//!
+//! The [`Broker`] listens on a QUIC endpoint, accepts connections, and routes
+//! `PUBLISH` frames to every subscriber of the matching topic. Each connection
+//! is handled in its own task by a [`ConnectionHandler`]; each topic owns a
+//! [`tokio::sync::broadcast`] channel so a publish fans out to all subscribers
+//! without per-subscriber bookkeeping in the hot path.
+
+mod config;
+mod connection;
+mod error;
+mod registry;
+mod server;
+mod tls;
+
+pub use config::{BrokerConfig, CertificateConfig};
+pub use error::BrokerError;
+pub use server::Broker;

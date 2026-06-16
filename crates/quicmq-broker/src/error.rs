@@ -1,0 +1,39 @@
+//! The [`BrokerError`] type covering startup, TLS, and connection failures.
+
+use std::net::SocketAddr;
+
+use thiserror::Error;
+
+/// Errors produced by the broker during startup and operation.
+#[derive(Debug, Error)]
+pub enum BrokerError {
+    /// Binding the QUIC endpoint to the listen address failed.
+    #[error("failed to bind QUIC endpoint to {addr}: {source}")]
+    Bind {
+        /// The address the broker tried to bind.
+        addr: SocketAddr,
+        /// The underlying I/O error.
+        source: std::io::Error,
+    },
+
+    /// Generating or loading the TLS certificate failed.
+    #[error("TLS configuration error: {0}")]
+    Tls(String),
+
+    /// Reading a certificate or key file from disk failed.
+    #[error("failed to read {path}: {source}")]
+    CertIo {
+        /// The path that could not be read.
+        path: String,
+        /// The underlying I/O error.
+        source: std::io::Error,
+    },
+
+    /// A QUIC connection-level error occurred while serving a client.
+    #[error("connection error: {0}")]
+    Connection(#[from] quinn::ConnectionError),
+
+    /// An error occurred while reading or writing protocol frames.
+    #[error("protocol error: {0}")]
+    Protocol(#[from] quicmq_core::ProtocolError),
+}

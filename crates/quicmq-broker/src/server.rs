@@ -1,0 +1,138 @@
+//! The [`Broker`]: binds the QUIC endpoint and accepts connections.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use quinn::Endpoint;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info};
+
+use crate::config::BrokerConfig;
+use crate::connection::ConnectionHandler;
+use crate::error::BrokerError;
+use crate::registry::Registry;
+use crate::tls;
+
+/// A running quicmq broker.
+///
+/// Construct one with [`Broker::bind`], which opens the QUIC endpoint so the
+/// bound address is known, then drive it with [`Broker::run`].
+pub struct Broker {
+    endpoint: Endpoint,
+    registry: Arc<Registry>,
+    config: Arc<BrokerConfig>,
+    cancel: CancellationToken,
+}
+
+impl Broker {
+    /// Binds the QUIC endpoint described by `config` without yet accepting
+    /// connections.
+    ///
+    /// Binding eagerly lets callers read [`Broker::local_addr`] — useful when
+    /// the config requests an ephemeral port (`127.0.0.1:0`), as the test
+    /// suite does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BrokerError`] if the TLS certificate cannot be built or the
+    /// socket cannot be bound.
+    pub fn bind(config: BrokerConfig) -> Result<Self, BrokerError> {
+        let server_config = tls::server_config(&config.certificate)?;
+        let endpoint = Endpoint::server(server_config, config.listen_addr).map_err(|source| {
+            BrokerError::Bind {
+                addr: config.listen_addr,
+                source,
+            }
+        })?;
+
+        let registry = Arc::new(Registry::new(config.topic_channel_capacity));
+        Ok(Self {
+            endpoint,
+            registry,
+            config: Arc::new(config),
+            cancel: CancellationToken::new(),
+        })
+    }
+
+    /// Returns the address the endpoint is actually bound to.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BrokerError::Tls`] only if the endpoint has no local address,
+    /// which should not happen for a successfully bound server.
+    pub fn local_addr(&self) -> Result<SocketAddr, BrokerError> {
+        self.endpoint
+            .local_addr()
+            .map_err(|e| BrokerError::Tls(format!("endpoint has no local address: {e}")))
+    }
+
+    /// Returns a handle that, when cancelled, triggers graceful shutdown.
+    ///
+    /// Cloning the token is cheap; call `.cancel()` on the clone from anywhere
+    /// to stop the broker's [`run`](Self::run) loop.
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    /// Accepts connections until the shutdown token is cancelled.
+    ///
+    /// Each accepted connection is handled in its own task. On shutdown the
+    /// loop stops accepting, signals in-flight handlers via their child tokens,
+    /// and closes the endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BrokerError`] only for unrecoverable endpoint failures.
+    /// Per-connection errors are handled inside the connection tasks and never
+    /// bubble up here.
+    pub async fn run(self) -> Result<(), BrokerError> {
+        let local = self.local_addr()?;
+        info!(%local, "broker listening");
+
+        loop {
+            tokio::select! {
+                incoming = self.endpoint.accept() => {
+                    match incoming {
+                        Some(incoming) => self.spawn_connection(incoming),
+                        // `None` means the endpoint was closed.
+                        None => break,
+                    }
+                }
+                _ = self.cancel.cancelled() => {
+                    debug!("shutdown requested; halting accept loop");
+                    break;
+                }
+            }
+        }
+
+        // Close the endpoint and let in-flight connections drain. Handlers
+        // observe their cancellation child tokens and finish their streams.
+        self.endpoint.close(0u32.into(), b"broker shutting down");
+        self.endpoint.wait_idle().await;
+        info!("broker stopped");
+        Ok(())
+    }
+
+    /// Spawns a task that completes the handshake and serves one connection.
+    fn spawn_connection(&self, incoming: quinn::Incoming) {
+        let registry = Arc::clone(&self.registry);
+        let config = Arc::clone(&self.config);
+        let cancel = self.cancel.child_token();
+
+        // Fire-and-forget: each connection is independent and self-contained.
+        // Its lifetime is bounded by the client and by `cancel`, so we do not
+        // retain the JoinHandle — dropping it detaches the task by design.
+        tokio::spawn(async move {
+            let connection = match incoming.await {
+                Ok(connection) => connection,
+                Err(e) => {
+                    debug!(error = %e, "handshake failed");
+                    return;
+                }
+            };
+            ConnectionHandler::new(registry, config, cancel)
+                .run(connection)
+                .await;
+        });
+    }
+}

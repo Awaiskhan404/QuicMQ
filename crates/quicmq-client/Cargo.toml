@@ -9,6 +9,7 @@ quicmq-core = { workspace = true }
 tokio = { workspace = true }
 quinn = { workspace = true }
 rustls = { workspace = true }
+rustls-native-certs = "0.8"
 bytes = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
