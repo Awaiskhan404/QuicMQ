@@ -9,6 +9,9 @@ pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 /// The default per-topic broadcast channel capacity.
 pub const DEFAULT_TOPIC_CHANNEL_CAPACITY: usize = 1024;
 
+/// The default maximum WAL segment size: 64 MiB.
+pub const DEFAULT_MAX_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+
 /// How the broker obtains its TLS certificate.
 #[derive(Debug, Clone)]
 pub enum CertificateConfig {
@@ -41,17 +44,26 @@ pub struct BrokerConfig {
     /// this far behind it begins to lose messages (lagged), which the broker
     /// surfaces rather than blocking the publisher.
     pub topic_channel_capacity: usize,
+    /// Directory under which per-topic write-ahead logs are stored. Each topic
+    /// gets its own subdirectory so its segments are independent.
+    pub wal_dir: PathBuf,
+    /// The maximum size of a single WAL segment file, in bytes, before the
+    /// writer rotates to a new segment.
+    pub max_segment_bytes: u64,
 }
 
 impl BrokerConfig {
     /// Creates a development configuration: the given listen address, a
-    /// self-signed certificate, and default payload and channel limits.
+    /// self-signed certificate, default payload and channel limits, and a WAL
+    /// directory of `./quicmq-wal`.
     pub fn new(listen_addr: SocketAddr) -> Self {
         Self {
             listen_addr,
             certificate: CertificateConfig::SelfSigned,
             max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
             topic_channel_capacity: DEFAULT_TOPIC_CHANNEL_CAPACITY,
+            wal_dir: PathBuf::from("quicmq-wal"),
+            max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
         }
     }
 }

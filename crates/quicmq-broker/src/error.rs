@@ -36,4 +36,8 @@ pub enum BrokerError {
     /// An error occurred while reading or writing protocol frames.
     #[error("protocol error: {0}")]
     Protocol(#[from] quicmq_core::ProtocolError),
+
+    /// An error occurred in the write-ahead log.
+    #[error("write-ahead log error: {0}")]
+    Wal(#[from] quicmq_wal::WalError),
 }

@@ -14,6 +14,8 @@ path = "src/main.rs"
 
 [dependencies]
 quicmq-core = { workspace = true }
+quicmq-wal = { workspace = true }
+futures = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 quinn = { workspace = true }
@@ -30,6 +32,9 @@ anyhow = { workspace = true }
 
 [dev-dependencies]
 quicmq-client = { workspace = true }
+quicmq-wal = { workspace = true }
 quinn = { workspace = true }
 rustls = { workspace = true }
 tracing-subscriber = { workspace = true }
+tempfile = { workspace = true }
+bytes = { workspace = true }

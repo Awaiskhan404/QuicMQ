@@ -29,8 +29,13 @@ fn start_broker() -> (SocketAddr, CancellationToken, std::thread::JoinHandle<()>
             .build()
             .expect("runtime builds");
         runtime.block_on(async move {
+            // A throwaway WAL directory per broker keeps the test isolated and
+            // out of the working tree. The guard is held for the broker's run.
+            let wal_dir = tempfile::tempdir().expect("temp wal dir");
             let listen: SocketAddr = "127.0.0.1:0".parse().expect("addr");
-            let broker = Broker::bind(BrokerConfig::new(listen)).expect("broker binds");
+            let mut config = BrokerConfig::new(listen);
+            config.wal_dir = wal_dir.path().to_path_buf();
+            let broker = Broker::bind(config).expect("broker binds");
             let addr = broker.local_addr().expect("local addr");
             let shutdown = broker.shutdown_token();
             // Propagate the external cancel into the broker's own token.

@@ -45,7 +45,11 @@ impl Broker {
             }
         })?;
 
-        let registry = Arc::new(Registry::new(config.topic_channel_capacity));
+        let registry = Arc::new(Registry::new(
+            config.topic_channel_capacity,
+            config.wal_dir.clone(),
+            config.max_segment_bytes,
+        ));
         Ok(Self {
             endpoint,
             registry,
