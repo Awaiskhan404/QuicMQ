@@ -42,6 +42,17 @@ impl MessageIdGenerator {
         Self::default()
     }
 
+    /// Creates a generator whose first id will be `next`.
+    ///
+    /// Used to resume a monotonic id sequence after a restart: seed it with one
+    /// past the highest id already persisted so new ids never collide with
+    /// existing ones.
+    pub fn starting_at(next: u64) -> Self {
+        Self {
+            next: AtomicU64::new(next),
+        }
+    }
+
     /// Returns the next unique [`MessageId`].
     pub fn next_id(&self) -> MessageId {
         MessageId(self.next.fetch_add(1, Ordering::Relaxed))
