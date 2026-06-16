@@ -2,7 +2,15 @@
 name = "quicmq-broker"
 version = "0.1.0"
 edition = "2021"
-description = "QUIC pub/sub broker server for quicmq"
+description = "QUIC pub/sub broker server and library for quicmq"
+
+[lib]
+name = "quicmq_broker"
+path = "src/lib.rs"
+
+[[bin]]
+name = "quicmq-broker"
+path = "src/main.rs"
 
 [dependencies]
 quicmq-core = { workspace = true }
@@ -16,6 +24,9 @@ bytes = { workspace = true }
 dashmap = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
 
 [dev-dependencies]
 quicmq-client = { workspace = true }
