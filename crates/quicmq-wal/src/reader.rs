@@ -38,6 +38,51 @@ impl WalReader {
         })
     }
 
+    /// Returns the highest message id stored in the topic WAL at `dir`, or
+    /// `None` if the directory is empty, contains no entries, or does not exist.
+    ///
+    /// Message ids are assigned in increasing order and segments are written in
+    /// increasing id order, so the highest id is the last valid entry of the
+    /// last segment. This reads only that final segment — not the whole log —
+    /// making it cheap enough to call for every topic on broker startup.
+    ///
+    /// A trailing partial entry (an interrupted write) is skipped as a clean end
+    /// of segment; a complete-but-corrupt entry surfaces as
+    /// [`WalError::CorruptEntry`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalError`] if the directory cannot be scanned or the last
+    /// segment cannot be read or holds a corrupt entry.
+    pub async fn highest_id(dir: &Path) -> Result<Option<MessageId>, WalError> {
+        // A missing directory simply has no history yet.
+        if tokio::fs::metadata(dir).await.is_err() {
+            return Ok(None);
+        }
+
+        let segments = scan_segments(dir).await?;
+        let Some(last) = segments.last().copied() else {
+            return Ok(None);
+        };
+
+        let path = segment_path(dir, last);
+        let file = File::open(&path).await?;
+        let mut reader = BufReader::new(file);
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf).await?;
+
+        // Walk the segment's entries, keeping the id of the last complete one.
+        let mut highest = None;
+        let mut offset = 0usize;
+        while let Decoded::Entry { message, consumed } =
+            decode_entry(&buf[offset..], offset as u64)?
+        {
+            highest = Some(message.id);
+            offset += consumed;
+        }
+        Ok(highest)
+    }
+
     /// Streams every entry whose message id is `>= from`, in order.
     ///
     /// Entries are read segment by segment in ascending id order. Within the

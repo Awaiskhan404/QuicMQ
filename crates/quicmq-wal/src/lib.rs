@@ -282,4 +282,76 @@ mod tests {
         let read = collect_from(dir.path(), 0).await;
         assert_eq!(read.len(), 4);
     }
+
+    #[tokio::test]
+    async fn wal_reader_highest_id_returns_none_for_empty_dir() {
+        let dir = TempDir::new().expect("tempdir");
+        // A freshly created, never-written directory has no entries.
+        let highest = WalReader::highest_id(dir.path())
+            .await
+            .expect("highest_id ok");
+        assert_eq!(highest, None);
+
+        // A non-existent directory is likewise treated as empty.
+        let missing = dir.path().join("does-not-exist");
+        let highest = WalReader::highest_id(&missing)
+            .await
+            .expect("highest_id ok");
+        assert_eq!(highest, None);
+    }
+
+    #[tokio::test]
+    async fn wal_reader_highest_id_returns_last_id_written() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut writer = WalWriter::open(WalConfig::new(dir.path()))
+            .await
+            .expect("writer opens");
+        for i in [3u64, 7, 42] {
+            writer.append(&message(i, "t", b"x")).await.expect("append");
+        }
+        writer.flush().await.expect("flush");
+
+        let highest = WalReader::highest_id(dir.path())
+            .await
+            .expect("highest_id ok");
+        assert_eq!(highest, Some(MessageId(42)));
+    }
+
+    #[tokio::test]
+    async fn wal_reader_highest_id_scans_last_segment_only() {
+        let dir = TempDir::new().expect("tempdir");
+        // A tiny segment limit forces rotation so the highest id lives in a
+        // later segment, not segment 0.
+        let config = WalConfig {
+            dir: dir.path().to_path_buf(),
+            max_segment_bytes: 16,
+        };
+        let mut writer = WalWriter::open(config).await.expect("writer opens");
+        for i in 0..6u64 {
+            writer
+                .append(&message(i, "t", b"payload-bytes"))
+                .await
+                .expect("append");
+        }
+        writer.flush().await.expect("flush");
+
+        // More than one segment must exist for this test to be meaningful.
+        let segments = super::segment::scan_segments(dir.path())
+            .await
+            .expect("scan");
+        assert!(segments.len() > 1, "expected multiple segments");
+
+        // Corrupting segment 0 must not affect the result: highest_id reads only
+        // the last segment, where the highest id (5) lives.
+        let first = super::segment::segment_path(dir.path(), 0);
+        let mut bytes = fs::read(&first).await.expect("read seg 0");
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        fs::write(&first, &bytes).await.expect("write seg 0");
+
+        let highest = WalReader::highest_id(dir.path())
+            .await
+            .expect("highest_id ok despite corrupt earlier segment");
+        assert_eq!(highest, Some(MessageId(5)));
+    }
 }
