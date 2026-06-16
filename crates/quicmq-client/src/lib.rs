@@ -2,10 +2,17 @@
 //! Async Rust client for quicmq.
 //!
 //! Connect with [`QuicMQClient::connect`], then [`publish`](QuicMQClient::publish)
-//! payloads and [`subscribe`](QuicMQClient::subscribe) to topics. The client
-//! multiplexes all traffic over a single QUIC bidirectional stream in Phase 1:
-//! an internal writer task owns the send half and a reader task demultiplexes
-//! incoming `DELIVER` frames to the matching [`Subscriber`].
+//! payloads and [`subscribe`](QuicMQClient::subscribe) to topics.
+//!
+//! Traffic is split across streams. A single **control** bidirectional stream
+//! carries everything the client sends — `SUBSCRIBE`, `PUBLISH`, `ACK`,
+//! `REPLAY`, `PING` — plus the broker's `ERROR` and `PONG` replies. Message
+//! `DELIVER` frames arrive on **per-topic unidirectional streams** the broker
+//! opens, one per subscription, so a slow consumer on one topic never blocks
+//! delivery on another. Internal tasks own each stream: a writer for the
+//! control send half, a reader for the control recv half, and an accept loop
+//! that spawns a reader per incoming delivery stream. All readers demultiplex
+//! `DELIVER` frames to the matching [`Subscriber`] by topic.
 
 mod config;
 mod error;
@@ -18,7 +25,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use quicmq_core::codec::{read_frame, write_frame};
-use quicmq_core::{Frame, Message, ProtocolError, TopicName};
+use quicmq_core::{Frame, Message, MessageId, ProtocolError, TopicName};
 use tokio::sync::{mpsc, Mutex, Notify};
 use tracing::{debug, warn};
 
@@ -53,6 +60,8 @@ pub struct QuicMQClient {
     // Held so the tasks are aborted when the client is dropped.
     reader: tokio::task::JoinHandle<()>,
     writer: tokio::task::JoinHandle<()>,
+    /// Accepts the broker's per-topic delivery streams and reads each one.
+    acceptor: tokio::task::JoinHandle<()>,
 }
 
 impl QuicMQClient {
@@ -95,12 +104,17 @@ impl QuicMQClient {
         let pong = Arc::new(Notify::new());
 
         let writer = tokio::spawn(writer_task(send, out_rx));
-        let reader = tokio::spawn(reader_task(
+        let reader = tokio::spawn(control_reader_task(
             recv,
             Arc::clone(&routes),
             err_tx,
             Arc::clone(&pong),
         ));
+        // The broker opens one unidirectional stream per topic subscription and
+        // sends that topic's DELIVER frames on it. Accept those streams and read
+        // each in its own task so a slow consumer on one topic never blocks
+        // delivery on another.
+        let acceptor = tokio::spawn(acceptor_task(connection.clone(), Arc::clone(&routes)));
 
         Ok(Self {
             connection,
@@ -110,6 +124,7 @@ impl QuicMQClient {
             pong,
             reader,
             writer,
+            acceptor,
         })
     }
 
@@ -148,6 +163,39 @@ impl QuicMQClient {
             .map_err(|_| ClientError::ConnectionClosed)?;
 
         Ok(Subscriber { topic, rx })
+    }
+
+    /// Acknowledges that the client has durably processed message `msg_id`.
+    ///
+    /// The broker records this as the subscriber's last-acked id. After a
+    /// reconnect the client re-subscribes and calls [`replay`](Self::replay)
+    /// with the id after its last ack to resume the stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::ConnectionClosed`] if the connection has ended.
+    pub async fn ack(&self, msg_id: MessageId) -> Result<(), ClientError> {
+        self.outbound
+            .send(Frame::Ack { msg_id })
+            .await
+            .map_err(|_| ClientError::ConnectionClosed)
+    }
+
+    /// Requests replay of `topic`'s history from message id `from`, inclusive.
+    ///
+    /// The broker streams every persisted message on `topic` with id `>= from`
+    /// on that topic's delivery stream; replayed messages reach the topic's
+    /// [`Subscriber`] exactly like live ones. The client must already be
+    /// subscribed to `topic` so the delivery stream exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::ConnectionClosed`] if the connection has ended.
+    pub async fn replay(&self, topic: TopicName, from: MessageId) -> Result<(), ClientError> {
+        self.outbound
+            .send(Frame::Replay { topic, from })
+            .await
+            .map_err(|_| ClientError::ConnectionClosed)
     }
 
     /// Round-trips a `PING`/`PONG` with the broker.
@@ -196,6 +244,7 @@ impl Drop for QuicMQClient {
         self.connection.close(0u32.into(), b"client dropped");
         self.reader.abort();
         self.writer.abort();
+        self.acceptor.abort();
     }
 }
 
@@ -244,8 +293,10 @@ async fn writer_task(mut send: quinn::SendStream, mut out_rx: mpsc::Receiver<Fra
     let _ = send.finish();
 }
 
-/// Reads frames from the broker and routes them to subscribers.
-async fn reader_task(
+/// Reads the control stream: `ERROR` and `PONG` replies, plus any `DELIVER`
+/// frames that arrive on it (the broker delivers on per-topic uni streams, but
+/// routing a stray control-stream `DELIVER` is harmless and future-proof).
+async fn control_reader_task(
     mut recv: quinn::RecvStream,
     routes: Routes,
     err_tx: mpsc::Sender<ProtocolErrorReport>,
@@ -254,16 +305,7 @@ async fn reader_task(
     loop {
         match read_frame(&mut recv).await {
             Ok(Frame::Deliver { id, topic, payload }) => {
-                let message = Message::new(id, topic.clone(), payload, 0);
-                let sender = routes.lock().await.get(&topic).cloned();
-                if let Some(sender) = sender {
-                    // A full subscriber channel means the application is not
-                    // consuming fast enough; drop rather than stall the reader,
-                    // which would block every other subscription.
-                    if sender.try_send(message).is_err() {
-                        warn!(%topic, "subscriber channel full; dropping message");
-                    }
-                }
+                route_delivery(&routes, id, topic, payload).await;
             }
             Ok(Frame::Error { code, message }) => {
                 warn!(?code, %message, "broker reported error");
@@ -278,19 +320,76 @@ async fn reader_task(
             // Broker-only-inbound frame types arriving here are protocol noise.
             Ok(other) => debug!(?other, "ignoring unexpected frame from broker"),
             Err(ProtocolError::UnexpectedEof) => {
-                debug!("broker closed the stream");
+                debug!("broker closed the control stream");
                 break;
             }
             Err(e) => {
-                debug!(error = %e, "client reader stopping");
+                debug!(error = %e, "client control reader stopping");
                 break;
             }
         }
     }
 
-    // The stream has ended. Clear the routing table so every subscriber's
-    // delivery channel is dropped; this wakes any task awaiting `next()` with a
-    // `ConnectionClosed` rather than letting it hang. The client itself also
-    // holds a clone of `routes`, so without this the senders would survive.
+    // The control stream has ended, which means the connection is closing. Clear
+    // the routing table so every subscriber's delivery channel is dropped; this
+    // wakes any task awaiting `next()` with a `ConnectionClosed` rather than
+    // letting it hang. The client itself also holds a clone of `routes`, so
+    // without this the senders would survive.
     routes.lock().await.clear();
+}
+
+/// Accepts the broker's per-topic delivery streams, reading each in its own
+/// task so topics never block one another.
+async fn acceptor_task(connection: quinn::Connection, routes: Routes) {
+    loop {
+        match connection.accept_uni().await {
+            Ok(recv) => {
+                // Each delivery stream is independent; read it in its own task.
+                // Fire-and-forget: the task ends when the stream finishes or the
+                // connection closes, so we do not retain its handle.
+                tokio::spawn(delivery_reader_task(recv, Arc::clone(&routes)));
+            }
+            Err(e) => {
+                // The connection closed: no more delivery streams will arrive.
+                debug!(error = %e, "client acceptor stopping");
+                break;
+            }
+        }
+    }
+}
+
+/// Reads `DELIVER` frames from one per-topic delivery stream until it ends.
+async fn delivery_reader_task(mut recv: quinn::RecvStream, routes: Routes) {
+    loop {
+        match read_frame(&mut recv).await {
+            Ok(Frame::Deliver { id, topic, payload }) => {
+                route_delivery(&routes, id, topic, payload).await;
+            }
+            // The delivery stream carries only DELIVER frames; anything else is
+            // protocol noise we ignore without tearing the stream down.
+            Ok(other) => debug!(?other, "ignoring non-DELIVER frame on delivery stream"),
+            Err(ProtocolError::UnexpectedEof) => {
+                debug!("delivery stream finished");
+                break;
+            }
+            Err(e) => {
+                debug!(error = %e, "delivery reader stopping");
+                break;
+            }
+        }
+    }
+}
+
+/// Routes one delivered message to its topic's subscriber channel.
+async fn route_delivery(routes: &Routes, id: MessageId, topic: TopicName, payload: Bytes) {
+    let message = Message::new(id, topic.clone(), payload, 0);
+    let sender = routes.lock().await.get(&topic).cloned();
+    if let Some(sender) = sender {
+        // A full subscriber channel means the application is not consuming fast
+        // enough; drop rather than stall the reader, which would block delivery
+        // for this topic.
+        if sender.try_send(message).is_err() {
+            warn!(%topic, "subscriber channel full; dropping message");
+        }
+    }
 }
