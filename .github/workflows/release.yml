@@ -70,15 +70,26 @@ jobs:
           key: ${{ matrix.target }}
 
       # Linux ARM targets cross-compile with cargo-zigbuild, which uses Zig as
-      # the linker and pins the minimum GLIBC (`@2.17`, the oldest supported —
+      # the linker and pins the minimum GLIBC (`.2.17`, the oldest supported —
       # runs on any Linux from the last ~10 years). This avoids the GLIBC
-      # version mismatch that `cross`'s container images caused.
+      # version mismatch that `cross`'s container images caused. setup-zig puts
+      # zig on PATH reliably.
+      - name: Install Zig
+        if: matrix.use_cross
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - name: Install cargo-zigbuild
+        if: matrix.use_cross
+        run: cargo install cargo-zigbuild --locked
+
       - name: Build (zigbuild)
         if: matrix.use_cross
         run: |
-          pip install ziglang
-          cargo install cargo-zigbuild
-          cargo zigbuild --release --target ${{ matrix.target }}@2.17 -p quicmq-broker -p quicmq-cli
+          cargo zigbuild --release \
+            --target ${{ matrix.target }}.2.17 \
+            -p quicmq-broker -p quicmq-cli
 
       - name: Build (cargo)
         if: ${{ !matrix.use_cross }}
@@ -118,10 +129,15 @@ jobs:
       - name: Cache cargo registry and target
         uses: Swatinem/rust-cache@v2
 
-      - name: Install zigbuild and cargo-deb
+      # setup-zig puts zig on PATH reliably for the arm64 zigbuild below.
+      - name: Install Zig
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - name: Install cargo-zigbuild and cargo-deb
         run: |
-          pip install ziglang
-          cargo install cargo-zigbuild
+          cargo install cargo-zigbuild --locked
           cargo install cargo-deb
 
       # The .deb assets reference target/<target>/release binaries; build them
@@ -131,7 +147,7 @@ jobs:
         run: cargo build --release --target x86_64-unknown-linux-gnu -p quicmq-broker -p quicmq-cli
 
       - name: Build arm64 binaries
-        run: cargo zigbuild --release --target aarch64-unknown-linux-gnu@2.17 -p quicmq-broker -p quicmq-cli
+        run: cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.17 -p quicmq-broker -p quicmq-cli
 
       - name: Package .deb (amd64)
         run: cargo deb -p quicmq-broker --target x86_64-unknown-linux-gnu --no-build
