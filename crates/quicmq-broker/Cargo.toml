@@ -12,9 +12,14 @@ extended-description = "A message broker built on QUIC."
 depends = "$auto"
 section = "net"
 priority = "optional"
+# Binary asset paths must start with the literal `target/release/` prefix so
+# cargo-deb's target-dir detection rewrites it to `target/<triple>/release/`
+# when `--target` is passed. In this workspace that resolves against the
+# workspace-root target dir (where the binaries are actually built). The LICENSE
+# and README are source files, so they keep a manifest-relative `../../` path.
 assets = [
-    ["../../target/release/quicmq-broker", "usr/bin/", "755"],
-    ["../../target/release/quicmq", "usr/bin/", "755"],
+    ["target/release/quicmq-broker", "usr/bin/", "755"],
+    ["target/release/quicmq", "usr/bin/", "755"],
     ["../../README.md", "usr/share/doc/quicmq/README.md", "644"],
 ]
 

@@ -12,9 +12,12 @@ extended-description = "A message broker built on QUIC."
 depends = "$auto"
 section = "net"
 priority = "optional"
+# See the broker manifest: binary paths use the `target/release/` magic prefix
+# (rewritten to `target/<triple>/release/` under `--target`); source files use
+# a manifest-relative `../../` path.
 assets = [
-    ["../../target/release/quicmq-broker", "usr/bin/", "755"],
-    ["../../target/release/quicmq", "usr/bin/", "755"],
+    ["target/release/quicmq-broker", "usr/bin/", "755"],
+    ["target/release/quicmq", "usr/bin/", "755"],
     ["../../README.md", "usr/share/doc/quicmq/README.md", "644"],
 ]
 
