@@ -18,6 +18,8 @@ pub enum ErrorCode {
     UnknownFrameType = 1004,
     /// The frame could not be parsed from its bytes.
     MalformedFrame = 1005,
+    /// The connection exceeded its configured publish rate limit.
+    RateLimited = 1006,
 }
 
 impl ErrorCode {
@@ -36,6 +38,7 @@ impl ErrorCode {
             1003 => Some(Self::PayloadTooLarge),
             1004 => Some(Self::UnknownFrameType),
             1005 => Some(Self::MalformedFrame),
+            1006 => Some(Self::RateLimited),
             _ => None,
         }
     }
