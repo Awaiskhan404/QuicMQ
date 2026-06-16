@@ -23,6 +23,17 @@ assets = [
     ["../../README.md", "usr/share/doc/quicmq/README.md", "644"],
 ]
 
+# Variant for cross-architecture packaging (e.g. building the arm64 .deb on an
+# amd64 runner). The host's `dpkg-shlibdeps` cannot resolve foreign-arch shared
+# libraries, so `$auto` dependency detection fails; pin the runtime deps
+# explicitly instead. Selected with `cargo deb --variant cross`. The native-arch
+# build keeps `$auto` above. Combine with `--no-strip` since the host `strip`
+# cannot read foreign-arch ELF.
+[package.metadata.deb.variants.cross]
+# Keep the package name unchanged; by default a variant appends its name.
+name = "quicmq-broker"
+depends = "libc6, libgcc-s1"
+
 [lib]
 name = "quicmq_broker"
 path = "src/lib.rs"

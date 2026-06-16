@@ -149,11 +149,16 @@ jobs:
       - name: Build arm64 binaries
         run: cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.17 -p quicmq-broker -p quicmq-cli
 
+      # amd64 is the runner's native arch: $auto deps (dpkg-shlibdeps) and strip
+      # both work.
       - name: Package .deb (amd64)
         run: cargo deb -p quicmq-broker --target x86_64-unknown-linux-gnu --no-build
 
+      # arm64 is cross-built on this amd64 runner. The host's dpkg-shlibdeps and
+      # strip cannot process arm64 binaries, so use the `cross` deb variant
+      # (explicit deps instead of $auto) and skip stripping.
       - name: Package .deb (arm64)
-        run: cargo deb -p quicmq-broker --target aarch64-unknown-linux-gnu --no-build
+        run: cargo deb -p quicmq-broker --target aarch64-unknown-linux-gnu --variant cross --no-strip --no-build
 
       - name: Collect .deb files
         run: |
