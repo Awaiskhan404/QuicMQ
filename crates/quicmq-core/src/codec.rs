@@ -16,7 +16,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::error::{ErrorCode, ProtocolError};
 use crate::frame::{
-    Frame, TYPE_DELIVER, TYPE_ERROR, TYPE_PING, TYPE_PONG, TYPE_PUBLISH, TYPE_SUBSCRIBE,
+    Frame, TYPE_ACK, TYPE_DELIVER, TYPE_ERROR, TYPE_PING, TYPE_PONG, TYPE_PUBLISH, TYPE_REPLAY,
+    TYPE_SUBSCRIBE,
 };
 use crate::message::MessageId;
 use crate::topic::TopicName;
@@ -63,6 +64,13 @@ pub fn encode_frame(frame: &Frame) -> Bytes {
             let len = bytes.len().min(u16::MAX as usize);
             payload.put_u16(len as u16);
             payload.put_slice(&bytes[..len]);
+        }
+        Frame::Ack { msg_id } => {
+            payload.put_u64(msg_id.as_u64());
+        }
+        Frame::Replay { topic, from } => {
+            payload.put_u64(from.as_u64());
+            put_topic(&mut payload, topic);
         }
         Frame::Ping | Frame::Pong => {}
     }
@@ -172,6 +180,21 @@ pub fn decode_frame(type_byte: u8, mut payload: Bytes) -> Result<Frame, Protocol
             }
             Ok(Frame::Pong)
         }
+        TYPE_ACK => {
+            if payload.remaining() < 8 {
+                return Err(ProtocolError::Malformed("ACK missing message id"));
+            }
+            let msg_id = MessageId(payload.get_u64());
+            Ok(Frame::Ack { msg_id })
+        }
+        TYPE_REPLAY => {
+            if payload.remaining() < 8 {
+                return Err(ProtocolError::Malformed("REPLAY missing from id"));
+            }
+            let from = MessageId(payload.get_u64());
+            let topic = get_topic(&mut payload)?;
+            Ok(Frame::Replay { topic, from })
+        }
         other => Err(ProtocolError::UnknownFrameType(other)),
     }
 }
@@ -259,6 +282,23 @@ mod tests {
         let frame = Frame::Error {
             code: ErrorCode::PayloadTooLarge,
             message: "payload exceeds 1 MiB".to_string(),
+        };
+        assert_eq!(roundtrip(frame.clone()).await, frame);
+    }
+
+    #[tokio::test]
+    async fn frame_encode_decode_roundtrip_ack() {
+        let frame = Frame::Ack {
+            msg_id: MessageId(123),
+        };
+        assert_eq!(roundtrip(frame.clone()).await, frame);
+    }
+
+    #[tokio::test]
+    async fn frame_encode_decode_roundtrip_replay() {
+        let frame = Frame::Replay {
+            topic: topic("orders.eu"),
+            from: MessageId(42),
         };
         assert_eq!(roundtrip(frame.clone()).await, frame);
     }

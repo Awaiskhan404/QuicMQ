@@ -18,6 +18,10 @@ pub const TYPE_ERROR: u8 = 0x04;
 pub const TYPE_PING: u8 = 0x05;
 /// Frame type byte for `PONG`.
 pub const TYPE_PONG: u8 = 0x06;
+/// Frame type byte for `ACK`.
+pub const TYPE_ACK: u8 = 0x07;
+/// Frame type byte for `REPLAY`.
+pub const TYPE_REPLAY: u8 = 0x08;
 
 /// A single protocol frame, decoded from or ready to encode to the wire.
 ///
@@ -58,6 +62,24 @@ pub enum Frame {
     Ping,
     /// A keepalive response.
     Pong,
+    /// A client's acknowledgement that it has durably processed a message.
+    ///
+    /// The broker records this as the subscriber's last-acked id so a replay
+    /// after reconnect can resume from the right point.
+    Ack {
+        /// The id of the message being acknowledged.
+        msg_id: MessageId,
+    },
+    /// A client's request to replay a topic's messages from a given offset.
+    ///
+    /// The broker streams every message on `topic` with id `>= from` from the
+    /// write-ahead log, on the topic's dedicated delivery stream.
+    Replay {
+        /// The topic to replay.
+        topic: TopicName,
+        /// The lowest message id to replay, inclusive.
+        from: MessageId,
+    },
 }
 
 impl Frame {
@@ -70,6 +92,8 @@ impl Frame {
             Frame::Error { .. } => TYPE_ERROR,
             Frame::Ping => TYPE_PING,
             Frame::Pong => TYPE_PONG,
+            Frame::Ack { .. } => TYPE_ACK,
+            Frame::Replay { .. } => TYPE_REPLAY,
         }
     }
 }
