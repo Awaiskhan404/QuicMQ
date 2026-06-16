@@ -221,12 +221,19 @@ impl ConnectionHandler {
                 self.handle_replay(topic, from, out_tx, subscriptions)
                     .await?;
             }
+            // An application-level keepalive: reply with a PONG on the control
+            // stream so the client can confirm liveness.
             Frame::Ping => {
                 let _ = out_tx.send(Frame::Pong).await;
             }
+            // A PONG is just a keepalive reply (a client may answer a broker
+            // PING). Ignore it rather than treating it as a protocol error.
+            Frame::Pong => {
+                debug!("received pong keepalive");
+            }
             // The broker is the receiver, never the sender, of these frames.
             // A client sending them is misbehaving; reject without disconnecting.
-            Frame::Deliver { .. } | Frame::Error { .. } | Frame::Pong => {
+            Frame::Deliver { .. } | Frame::Error { .. } => {
                 let _ = out_tx
                     .send(Frame::Error {
                         code: ErrorCode::MalformedFrame,

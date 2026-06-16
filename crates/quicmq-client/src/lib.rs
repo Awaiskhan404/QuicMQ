@@ -13,6 +13,12 @@
 //! control send half, a reader for the control recv half, and an accept loop
 //! that spawns a reader per incoming delivery stream. All readers demultiplex
 //! `DELIVER` frames to the matching [`Subscriber`] by topic.
+//!
+//! Liveness on an otherwise idle connection is handled at the QUIC transport
+//! layer (the broker enables keepalives well within its idle timeout), and the
+//! client answers any application-level `PING` from the broker with a `PONG`.
+//! A proactive client-side `PING` timer is not needed for this and is Phase 3
+//! scope.
 
 mod config;
 mod error;
@@ -109,6 +115,9 @@ impl QuicMQClient {
             Arc::clone(&routes),
             err_tx,
             Arc::clone(&pong),
+            // The reader replies to a broker PING with a PONG by queueing it for
+            // the writer task, which owns the control send stream.
+            out_tx.clone(),
         ));
         // The broker opens one unidirectional stream per topic subscription and
         // sends that topic's DELIVER frames on it. Accept those streams and read
@@ -293,14 +302,16 @@ async fn writer_task(mut send: quinn::SendStream, mut out_rx: mpsc::Receiver<Fra
     let _ = send.finish();
 }
 
-/// Reads the control stream: `ERROR` and `PONG` replies, plus any `DELIVER`
-/// frames that arrive on it (the broker delivers on per-topic uni streams, but
-/// routing a stray control-stream `DELIVER` is harmless and future-proof).
+/// Reads the control stream: `ERROR` and `PONG` replies, `PING` keepalives, plus
+/// any `DELIVER` frames that arrive on it (the broker delivers on per-topic uni
+/// streams, but routing a stray control-stream `DELIVER` is harmless and
+/// future-proof).
 async fn control_reader_task(
     mut recv: quinn::RecvStream,
     routes: Routes,
     err_tx: mpsc::Sender<ProtocolErrorReport>,
     pong: Arc<Notify>,
+    out_tx: mpsc::Sender<Frame>,
 ) {
     loop {
         match read_frame(&mut recv).await {
@@ -312,6 +323,11 @@ async fn control_reader_task(
                 // Best-effort surface to `next_error`; if no one is listening
                 // and the channel is full, dropping the report is acceptable.
                 let _ = err_tx.try_send(ProtocolErrorReport { code, message });
+            }
+            // A PING from the broker is an application-level keepalive; reply
+            // with a PONG over the control stream so the broker sees liveness.
+            Ok(Frame::Ping) => {
+                let _ = out_tx.send(Frame::Pong).await;
             }
             // A PONG acknowledges a flush. `notify_one` stores a permit if no
             // waiter is parked yet, so a PONG that arrives before `flush` reaches
