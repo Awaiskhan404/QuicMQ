@@ -129,11 +129,22 @@ impl ConnectionHandler {
                     self.handle_frame(frame, out_tx, connection, forwarders)
                         .await?
                 }
-                // A clean EOF means the client finished the stream — normal.
-                Err(ProtocolError::UnexpectedEof) => return Ok(()),
+                // The client closing the connection — a clean EOF or a transport
+                // I/O error signalling the connection is gone — is a normal
+                // event, not a protocol violation. Log at debug and exit
+                // cleanly; do not try to send an ERROR frame down a dead stream.
+                Err(ProtocolError::UnexpectedEof) => {
+                    debug!("client disconnected");
+                    return Ok(());
+                }
+                Err(ProtocolError::Io(e)) if is_disconnect(&e) => {
+                    debug!(error = %e, "client disconnected");
+                    return Ok(());
+                }
                 Err(e) => {
-                    // A malformed frame is the client's fault, not fatal to the
-                    // broker: report it and keep serving.
+                    // A genuine protocol error (unknown frame type, bad length
+                    // prefix, invalid topic) is the client's fault but not fatal
+                    // to the broker: report it and keep serving.
                     warn!(error = %e, "rejecting malformed frame");
                     let _ = out_tx
                         .send(Frame::Error {
@@ -268,6 +279,23 @@ async fn forwarder_task(
             _ = cancel.cancelled() => return,
         }
     }
+}
+
+/// Returns `true` if an I/O error from the frame reader means the connection
+/// has closed, rather than that the client sent a malformed frame.
+///
+/// quinn maps a lost or closed connection to [`std::io::ErrorKind::NotConnected`]
+/// and a peer reset to [`std::io::ErrorKind::ConnectionReset`] when surfacing
+/// `ReadError` through `AsyncRead`. We also treat the usual transport-shutdown
+/// kinds as disconnects. A genuine protocol fault (for example quinn's
+/// illegal-ordered-read, which maps to `InvalidInput`) is deliberately not
+/// matched here so it still reaches the malformed-frame path.
+fn is_disconnect(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        error.kind(),
+        UnexpectedEof | NotConnected | ConnectionReset | ConnectionAborted | BrokenPipe
+    )
 }
 
 /// Internal connection error type, kept private to this module.
