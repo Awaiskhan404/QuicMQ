@@ -40,4 +40,8 @@ pub enum BrokerError {
     /// An error occurred in the write-ahead log.
     #[error("write-ahead log error: {0}")]
     Wal(#[from] quicmq_wal::WalError),
+
+    /// The Prometheus metrics recorder or scrape endpoint failed to start.
+    #[error("metrics error: {0}")]
+    Metrics(String),
 }

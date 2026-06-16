@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// The default maximum payload size accepted by the broker: 1 MiB.
 pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
@@ -30,6 +31,21 @@ pub enum CertificateConfig {
     },
 }
 
+/// A per-connection publish rate limit.
+///
+/// When set as [`BrokerConfig::default_rate_limit`], each connection may issue
+/// at most `requests` `PUBLISH` frames per `per_duration` window; publishes
+/// beyond that are rejected with a `RATE_LIMITED` error frame.
+///
+/// The limit is per-connection in Phase 3. Per-topic limits are Phase 4 scope.
+#[derive(Debug, Clone)]
+pub struct RateLimitConfig {
+    /// The maximum number of publishes permitted within `per_duration`.
+    pub requests: u64,
+    /// The window over which `requests` publishes are permitted.
+    pub per_duration: Duration,
+}
+
 /// Configuration for a [`crate::Broker`].
 #[derive(Debug, Clone)]
 pub struct BrokerConfig {
@@ -50,12 +66,18 @@ pub struct BrokerConfig {
     /// The maximum size of a single WAL segment file, in bytes, before the
     /// writer rotates to a new segment.
     pub max_segment_bytes: u64,
+    /// Address for the Prometheus `/metrics` scrape endpoint. `None` disables
+    /// metrics entirely: no recorder is installed and no endpoint is served.
+    pub metrics_addr: Option<SocketAddr>,
+    /// The default per-connection publish rate limit. `None` disables rate
+    /// limiting: every connection may publish without throttling.
+    pub default_rate_limit: Option<RateLimitConfig>,
 }
 
 impl BrokerConfig {
     /// Creates a development configuration: the given listen address, a
-    /// self-signed certificate, default payload and channel limits, and a WAL
-    /// directory of `./quicmq-wal`.
+    /// self-signed certificate, default payload and channel limits, a WAL
+    /// directory of `./quicmq-wal`, and metrics and rate limiting disabled.
     pub fn new(listen_addr: SocketAddr) -> Self {
         Self {
             listen_addr,
@@ -64,6 +86,8 @@ impl BrokerConfig {
             topic_channel_capacity: DEFAULT_TOPIC_CHANNEL_CAPACITY,
             wal_dir: PathBuf::from("quicmq-wal"),
             max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
+            metrics_addr: None,
+            default_rate_limit: None,
         }
     }
 }

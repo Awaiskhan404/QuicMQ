@@ -102,6 +102,27 @@ impl Broker {
         let local = self.local_addr()?;
         info!(%local, "broker listening");
 
+        // Start the Prometheus scrape endpoint if configured. The recorder is
+        // installed here (process-global, once) and the endpoint runs in its own
+        // task cancelled by the broker's shutdown token. A bind failure on the
+        // metrics port is fatal: the operator asked for metrics, so failing to
+        // serve them should not be silent.
+        let metrics_task = match self.config.metrics_addr {
+            Some(addr) => {
+                let handle = crate::metrics::install_recorder()?;
+                let cancel = self.cancel.child_token();
+                Some(tokio::spawn(async move {
+                    if let Err(e) = crate::metrics::serve(addr, handle, cancel).await {
+                        tracing::error!(error = %e, "metrics endpoint stopped with error");
+                    }
+                }))
+            }
+            None => {
+                crate::metrics::log_disabled();
+                None
+            }
+        };
+
         loop {
             tokio::select! {
                 incoming = self.endpoint.accept() => {
@@ -122,6 +143,14 @@ impl Broker {
         // observe their cancellation child tokens and finish their streams.
         self.endpoint.close(0u32.into(), b"broker shutting down");
         self.endpoint.wait_idle().await;
+
+        // The metrics endpoint shares the broker's cancellation token, so the
+        // `wait_idle` above has already signalled it to stop; await its task so
+        // shutdown is clean. A JoinError is not actionable here.
+        if let Some(task) = metrics_task {
+            let _ = task.await;
+        }
+
         info!("broker stopped");
         Ok(())
     }

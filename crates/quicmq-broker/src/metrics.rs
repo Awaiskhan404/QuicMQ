@@ -1,0 +1,203 @@
+//! Prometheus metrics: emission helpers and the scrape endpoint.
+//!
+//! The broker emits metrics through the [`metrics`] facade. When no recorder is
+//! installed every macro is a cheap no-op, so emission sites are unconditional
+//! and carry no runtime cost in the default (metrics-disabled) configuration.
+//!
+//! A recorder is installed and a `/metrics` HTTP endpoint is served only when
+//! [`BrokerConfig::metrics_addr`](crate::BrokerConfig) is `Some`. See
+//! [`serve`].
+//!
+//! ## Metric catalogue
+//!
+//! | name | kind | labels |
+//! |------|------|--------|
+//! | `messages_published_total` | counter | `topic` |
+//! | `messages_delivered_total` | counter | `topic`, `subscriber_id` |
+//! | `messages_expired_total` | counter | `topic` |
+//! | `active_connections` | gauge | — |
+//! | `active_subscriptions` | gauge | `topic` |
+//! | `publish_duration_seconds` | histogram | `topic` |
+//! | `wal_append_duration_seconds` | histogram | — |
+//! | `wal_segment_count` | gauge | — |
+//!
+//! `wal_append_duration_seconds` and `wal_segment_count` are emitted by the
+//! `quicmq-wal` crate; the rest are emitted here.
+
+use std::net::SocketAddr;
+use std::time::Instant;
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::routing::get;
+use axum::Router;
+use metrics_exporter_prometheus::PrometheusHandle;
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::error::BrokerError;
+
+/// Records that a message was published to `topic`.
+pub fn message_published(topic: &str) {
+    metrics::counter!("messages_published_total", "topic" => topic.to_owned()).increment(1);
+}
+
+/// Records that a message on `topic` was delivered to the subscriber identified
+/// by `connection_id`.
+pub fn message_delivered(topic: &str, connection_id: Uuid) {
+    metrics::counter!(
+        "messages_delivered_total",
+        "topic" => topic.to_owned(),
+        "subscriber_id" => connection_id.to_string(),
+    )
+    .increment(1);
+}
+
+/// Records that a message on `topic` expired (TTL elapsed before delivery).
+///
+/// The TTL / dead-letter path that drives this counter is a later Phase 3
+/// feature not yet wired into the broker, so this is currently unused; it exists
+/// now so the `messages_expired_total` series is defined and dashboards
+/// referencing it resolve. Marked `allow(dead_code)` deliberately for that
+/// reason.
+#[allow(dead_code)]
+pub fn message_expired(topic: &str) {
+    metrics::counter!("messages_expired_total", "topic" => topic.to_owned()).increment(1);
+}
+
+/// Records the wall-clock duration of one publish, in seconds, against `topic`.
+pub fn observe_publish_duration(topic: &str, started: Instant) {
+    metrics::histogram!("publish_duration_seconds", "topic" => topic.to_owned())
+        .record(started.elapsed().as_secs_f64());
+}
+
+/// Increments the active-connections gauge as a connection begins serving.
+pub fn connection_opened() {
+    metrics::gauge!("active_connections").increment(1.0);
+}
+
+/// Decrements the active-connections gauge as a connection finishes.
+pub fn connection_closed() {
+    metrics::gauge!("active_connections").decrement(1.0);
+}
+
+/// Increments `topic`'s active-subscriptions gauge.
+pub fn subscription_opened(topic: &str) {
+    metrics::gauge!("active_subscriptions", "topic" => topic.to_owned()).increment(1.0);
+}
+
+/// Decrements `topic`'s active-subscriptions gauge.
+pub fn subscription_closed(topic: &str) {
+    metrics::gauge!("active_subscriptions", "topic" => topic.to_owned()).decrement(1.0);
+}
+
+/// Installs the Prometheus recorder, returning a handle that renders the
+/// gathered metrics on demand.
+///
+/// Installing the recorder is process-global and may be done at most once; a
+/// second attempt (for example a second broker in the same test process) is
+/// reported as [`BrokerError::Metrics`].
+///
+/// # Errors
+///
+/// Returns [`BrokerError::Metrics`] if a recorder is already installed.
+pub fn install_recorder() -> Result<PrometheusHandle, BrokerError> {
+    let handle = metrics_exporter_prometheus::PrometheusBuilder::new()
+        .install_recorder()
+        .map_err(|e| BrokerError::Metrics(e.to_string()))?;
+    describe_metrics();
+    Ok(handle)
+}
+
+/// Registers a human-readable description for each metric so the exposition
+/// output is self-documenting and every series is defined even before its first
+/// observation.
+fn describe_metrics() {
+    use metrics::{describe_counter, describe_gauge, describe_histogram, Unit};
+
+    describe_counter!(
+        "messages_published_total",
+        "Total messages accepted and published, by topic"
+    );
+    describe_counter!(
+        "messages_delivered_total",
+        "Total messages delivered to subscribers, by topic and subscriber id"
+    );
+    describe_counter!(
+        "messages_expired_total",
+        "Total messages that expired before delivery, by topic"
+    );
+    describe_gauge!("active_connections", "Currently active client connections");
+    describe_gauge!(
+        "active_subscriptions",
+        "Currently active subscriptions, by topic"
+    );
+    describe_histogram!(
+        "publish_duration_seconds",
+        Unit::Seconds,
+        "Time to durably persist and fan out a publish, by topic"
+    );
+    describe_histogram!(
+        "wal_append_duration_seconds",
+        Unit::Seconds,
+        "Time to append one entry to the write-ahead log"
+    );
+    describe_gauge!("wal_segment_count", "Number of WAL segments written so far");
+
+    // Initialize the unlabeled gauges to 0 so they appear in the exposition
+    // output immediately, before any connection or WAL write — a scrape of a
+    // freshly started broker shows `active_connections 0` rather than an empty
+    // body. Labeled series cannot be seeded without inventing label values, so
+    // they appear on first observation, which is the conventional behaviour.
+    metrics::gauge!("active_connections").set(0.0);
+    metrics::gauge!("wal_segment_count").set(0.0);
+}
+
+/// Serves the `/metrics` scrape endpoint on `addr` until `cancel` fires.
+///
+/// Renders `handle`'s gathered metrics in the Prometheus text exposition
+/// format. Any path other than `/metrics` returns `404 Not Found`. The server
+/// shuts down gracefully when `cancel` is cancelled, so it participates in the
+/// broker's normal teardown.
+///
+/// # Errors
+///
+/// Returns [`BrokerError::Metrics`] if the listener cannot bind `addr`.
+pub async fn serve(
+    addr: SocketAddr,
+    handle: PrometheusHandle,
+    cancel: CancellationToken,
+) -> Result<(), BrokerError> {
+    let app = Router::new()
+        .route("/metrics", get(render))
+        .with_state(handle);
+
+    let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
+        BrokerError::Metrics(format!("failed to bind metrics endpoint {addr}: {e}"))
+    })?;
+    let bound = listener
+        .local_addr()
+        .map_err(|e| BrokerError::Metrics(e.to_string()))?;
+    info!(%bound, "metrics endpoint listening");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move { cancel.cancelled().await })
+        .await
+        .map_err(|e| BrokerError::Metrics(format!("metrics server error: {e}")))?;
+    Ok(())
+}
+
+/// Axum handler for `GET /metrics`: renders the current metric snapshot.
+///
+/// Unknown paths never reach here — the router answers them with `404` — so
+/// this always returns `200 OK` with the exposition-format body.
+async fn render(State(handle): State<PrometheusHandle>) -> (StatusCode, String) {
+    (StatusCode::OK, handle.render())
+}
+
+/// Logs at warn that metrics are disabled. Kept here so the call site in the
+/// server reads clearly.
+pub fn log_disabled() {
+    warn!("metrics endpoint disabled (no metrics_addr configured)");
+}

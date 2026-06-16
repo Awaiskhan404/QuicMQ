@@ -10,10 +10,12 @@
 mod config;
 mod connection;
 mod error;
+mod metrics;
+mod rate_limit;
 mod registry;
 mod server;
 mod tls;
 
-pub use config::{BrokerConfig, CertificateConfig};
+pub use config::{BrokerConfig, CertificateConfig, RateLimitConfig};
 pub use error::BrokerError;
 pub use server::Broker;

@@ -212,14 +212,19 @@ impl Registry {
     /// # Errors
     ///
     /// Returns [`BrokerError`] if the WAL append or flush fails.
+    #[tracing::instrument(
+        name = "topic::publish",
+        skip(self, payload),
+        fields(topic = %topic, msg_id = tracing::field::Empty, payload_len = payload.len())
+    )]
     pub async fn publish(&self, topic: TopicName, payload: Bytes) -> Result<usize, BrokerError> {
+        let started = std::time::Instant::now();
         let topic_entry = self.topic(&topic).await?;
-        let message = Arc::new(Message::new(
-            self.id_generator.next_id(),
-            topic,
-            payload,
-            now_unix_millis(),
-        ));
+        let id = self.id_generator.next_id();
+        // The id is only known after generation; record it on the span now.
+        tracing::Span::current().record("msg_id", id.as_u64());
+        let topic_name = topic.clone();
+        let message = Arc::new(Message::new(id, topic, payload, now_unix_millis()));
 
         // Durability first: append and flush before any subscriber sees it.
         {
@@ -231,6 +236,8 @@ impl Registry {
         // `send` returns Err only when there are no receivers; that is the
         // expected no-subscribers case, not an error — zero deliveries.
         let delivered = topic_entry.tx.send(message).unwrap_or(0);
+        crate::metrics::message_published(topic_name.as_str());
+        crate::metrics::observe_publish_duration(topic_name.as_str(), started);
         Ok(delivered)
     }
 

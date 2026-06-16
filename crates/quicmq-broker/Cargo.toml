@@ -29,6 +29,11 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 clap = { workspace = true }
 anyhow = { workspace = true }
+uuid = { workspace = true }
+metrics = { workspace = true }
+metrics-exporter-prometheus = { workspace = true }
+axum = { workspace = true }
+tower = { workspace = true }
 
 [dev-dependencies]
 quicmq-client = { workspace = true }
@@ -38,3 +43,5 @@ rustls = { workspace = true }
 tracing-subscriber = { workspace = true }
 tempfile = { workspace = true }
 bytes = { workspace = true }
+reqwest = { version = "0.12", default-features = false }
+tokio = { workspace = true }

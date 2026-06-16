@@ -37,9 +37,11 @@ use quicmq_core::codec::{read_frame, write_frame};
 use quicmq_core::{ErrorCode, Frame, Message, MessageId, ProtocolError, TopicName};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{debug, info_span, warn, Instrument};
+use uuid::Uuid;
 
 use crate::config::BrokerConfig;
+use crate::metrics::{self as broker_metrics};
 use crate::registry::{Registry, SubscriberId};
 
 /// Capacity of each topic's delivery channel feeding its uni-stream writer.
@@ -56,6 +58,9 @@ const CONTROL_CAPACITY: usize = 256;
 struct Subscription {
     /// This subscriber's slot id, used to record `ACK`s in the registry.
     subscriber_id: SubscriberId,
+    /// The topic this subscription is for, retained so teardown can decrement
+    /// the per-topic `active_subscriptions` gauge.
+    topic: TopicName,
     /// Feeds the topic's dedicated unidirectional delivery stream. Both the
     /// live forwarder and `REPLAY` send `DELIVER` frames here.
     delivery_tx: mpsc::Sender<Frame>,
@@ -67,11 +72,13 @@ struct Subscription {
 
 impl Subscription {
     /// Aborts the subscription's tasks. Dropping `delivery_tx` lets the writer
-    /// finish its stream cleanly once the forwarder is gone.
+    /// finish its stream cleanly once the forwarder is gone, and the gauge is
+    /// decremented to mirror the increment at subscribe time.
     fn shutdown(self) {
         self.forwarder.abort();
         drop(self.delivery_tx);
         self.writer.abort();
+        broker_metrics::subscription_closed(self.topic.as_str());
     }
 }
 
@@ -80,11 +87,16 @@ pub struct ConnectionHandler {
     registry: Arc<Registry>,
     config: Arc<BrokerConfig>,
     cancel: CancellationToken,
+    /// A per-connection identifier, generated on accept. Used both as a tracing
+    /// span field and as the `subscriber_id` metric label for this connection's
+    /// deliveries.
+    connection_id: Uuid,
 }
 
 impl ConnectionHandler {
     /// Creates a handler bound to the shared registry, config, and a child
-    /// cancellation token derived from the broker's.
+    /// cancellation token derived from the broker's. A fresh `connection_id` is
+    /// minted for tracing and metrics.
     pub fn new(
         registry: Arc<Registry>,
         config: Arc<BrokerConfig>,
@@ -94,6 +106,7 @@ impl ConnectionHandler {
             registry,
             config,
             cancel,
+            connection_id: Uuid::new_v4(),
         }
     }
 
@@ -103,20 +116,57 @@ impl ConnectionHandler {
     /// Errors that are part of normal operation — the client closing the
     /// connection, a stream finishing — are logged at debug level and not
     /// propagated, so one client's disconnect never tears down the broker.
+    ///
+    /// The whole connection lifetime runs inside a `connection::run` span
+    /// carrying the `connection_id`, so every event and child span emitted while
+    /// serving this client is attributed to it.
     pub async fn run(self, connection: quinn::Connection) {
         let peer = connection.remote_address();
-        match self.serve(connection).await {
-            Ok(()) => debug!(%peer, "connection closed cleanly"),
-            Err(e) => debug!(%peer, error = %e, "connection ended"),
+        let span = info_span!(
+            "connection::run",
+            connection_id = %self.connection_id,
+            %peer,
+        );
+        async move {
+            // The connection is now accepted and being served; account it in the
+            // active-connections gauge for its whole lifetime.
+            broker_metrics::connection_opened();
+            debug!("connection opened");
+            let result = self.serve(connection).await;
+            broker_metrics::connection_closed();
+            match result {
+                Ok(()) => debug!("connection closed cleanly"),
+                Err(e) => debug!(error = %e, "connection ended"),
+            }
         }
+        .instrument(span)
+        .await
     }
 
     /// The fallible body of [`run`](Self::run).
     async fn serve(&self, connection: quinn::Connection) -> Result<(), ConnError> {
         // The control stream: a single bidi stream the client opens on connect.
-        let (send, mut recv) = tokio::select! {
-            accepted = connection.accept_bi() => accepted?,
-            _ = self.cancel.cancelled() => return Ok(()),
+        // Accepting it is a distinct lifecycle event, traced under its own span.
+        // `Ok(None)` is clean cancellation before the stream opened.
+        let accept_span = info_span!("connection::accept", connection_id = %self.connection_id);
+        let accepted = async {
+            let result: Result<Option<(quinn::SendStream, quinn::RecvStream)>, ConnError> =
+                tokio::select! {
+                    accepted = connection.accept_bi() => {
+                        let pair = accepted?;
+                        debug!("control stream accepted");
+                        Ok(Some(pair))
+                    }
+                    _ = self.cancel.cancelled() => Ok(None),
+                };
+            result
+        }
+        .instrument(accept_span)
+        .await?;
+
+        let (send, mut recv) = match accepted {
+            Some(pair) => pair,
+            None => return Ok(()),
         };
 
         // A writer task owns the control send stream; the command loop and
@@ -127,8 +177,23 @@ impl ConnectionHandler {
         // One entry per active topic subscription on this connection.
         let mut subscriptions: HashMap<TopicName, Subscription> = HashMap::new();
 
+        // A per-connection publish rate limiter, present only when the broker is
+        // configured with a default rate limit. Owned here and never shared, so
+        // the single-threaded poll-based driving in `handle_publish` is sound.
+        let mut rate_limiter = self
+            .config
+            .default_rate_limit
+            .as_ref()
+            .map(crate::rate_limit::PublishRateLimiter::new);
+
         let result = self
-            .command_loop(&mut recv, &out_tx, &connection, &mut subscriptions)
+            .command_loop(
+                &mut recv,
+                &out_tx,
+                &connection,
+                &mut subscriptions,
+                &mut rate_limiter,
+            )
             .await;
 
         // Tear down: stop each subscription's tasks, then end the control writer.
@@ -149,6 +214,7 @@ impl ConnectionHandler {
         out_tx: &mpsc::Sender<Frame>,
         connection: &quinn::Connection,
         subscriptions: &mut HashMap<TopicName, Subscription>,
+        rate_limiter: &mut Option<crate::rate_limit::PublishRateLimiter>,
     ) -> Result<(), ConnError> {
         loop {
             let frame = tokio::select! {
@@ -167,7 +233,7 @@ impl ConnectionHandler {
 
             match frame {
                 Ok(frame) => {
-                    self.handle_frame(frame, out_tx, connection, subscriptions)
+                    self.handle_frame(frame, out_tx, connection, subscriptions, rate_limiter)
                         .await?
                 }
                 // The client closing the connection — a clean EOF or a transport
@@ -199,12 +265,37 @@ impl ConnectionHandler {
     }
 
     /// Acts on a single decoded frame.
+    ///
+    /// Each command is handled inside a `connection::handle_command` span whose
+    /// `command` field names the frame type and whose `topic` field, where the
+    /// frame carries one, identifies the target topic.
     async fn handle_frame(
         &self,
         frame: Frame,
         out_tx: &mpsc::Sender<Frame>,
         connection: &quinn::Connection,
         subscriptions: &mut HashMap<TopicName, Subscription>,
+        rate_limiter: &mut Option<crate::rate_limit::PublishRateLimiter>,
+    ) -> Result<(), ConnError> {
+        let span = info_span!(
+            "connection::handle_command",
+            command = command_name(&frame),
+            topic = frame_topic(&frame),
+        );
+        self.dispatch_frame(frame, out_tx, connection, subscriptions, rate_limiter)
+            .instrument(span)
+            .await
+    }
+
+    /// Dispatches a decoded frame to its handler. Separated from
+    /// [`handle_frame`](Self::handle_frame) so the span wraps the whole dispatch.
+    async fn dispatch_frame(
+        &self,
+        frame: Frame,
+        out_tx: &mpsc::Sender<Frame>,
+        connection: &quinn::Connection,
+        subscriptions: &mut HashMap<TopicName, Subscription>,
+        rate_limiter: &mut Option<crate::rate_limit::PublishRateLimiter>,
     ) -> Result<(), ConnError> {
         match frame {
             Frame::Subscribe { topic } => {
@@ -212,7 +303,8 @@ impl ConnectionHandler {
                     .await?;
             }
             Frame::Publish { topic, payload } => {
-                self.handle_publish(topic, payload, out_tx).await?;
+                self.handle_publish(topic, payload, out_tx, rate_limiter)
+                    .await?;
             }
             Frame::Ack { msg_id } => {
                 self.handle_ack(msg_id, subscriptions);
@@ -254,19 +346,19 @@ impl ConnectionHandler {
         connection: &quinn::Connection,
         subscriptions: &mut HashMap<TopicName, Subscription>,
     ) -> Result<(), ConnError> {
-        debug!(%topic, "subscribe");
+        debug!("subscribe");
 
         // A repeat SUBSCRIBE on the same connection/topic is a no-op: the first
         // subscription's stream already carries every message.
         if subscriptions.contains_key(&topic) {
-            debug!(%topic, "already subscribed on this connection; ignoring");
+            debug!("already subscribed on this connection; ignoring");
             return Ok(());
         }
 
         let subscription = match self.registry.subscribe(&topic).await {
             Ok(s) => s,
             Err(e) => {
-                warn!(%topic, error = %e, "failed to open subscription");
+                warn!(error = %e, "failed to open subscription");
                 let _ = out_tx
                     .send(Frame::Error {
                         code: ErrorCode::MalformedFrame,
@@ -285,16 +377,22 @@ impl ConnectionHandler {
             delivery_rx,
             self.cancel.child_token(),
         ));
+        // The forwarder records each live delivery against this connection's id
+        // (the `subscriber_id` metric label), so per-subscriber delivery rates
+        // are visible.
         let forwarder = tokio::spawn(forwarder_task(
             subscription.receiver,
             delivery_tx.clone(),
+            self.connection_id,
             self.cancel.child_token(),
         ));
 
+        broker_metrics::subscription_opened(topic.as_str());
         subscriptions.insert(
-            topic,
+            topic.clone(),
             Subscription {
                 subscriber_id: subscription.id,
+                topic,
                 delivery_tx,
                 forwarder,
                 writer,
@@ -303,13 +401,30 @@ impl ConnectionHandler {
         Ok(())
     }
 
-    /// Handles a `PUBLISH`: validates size, then logs and fans out the payload.
+    /// Handles a `PUBLISH`: enforces the rate limit and payload size, then logs
+    /// and fans out the payload.
     async fn handle_publish(
         &self,
         topic: TopicName,
         payload: bytes::Bytes,
         out_tx: &mpsc::Sender<Frame>,
+        rate_limiter: &mut Option<crate::rate_limit::PublishRateLimiter>,
     ) -> Result<(), ConnError> {
+        // Rate limit first, before any work: a throttled publish should cost the
+        // broker nothing beyond the rejection.
+        if let Some(limiter) = rate_limiter.as_mut() {
+            if !acquire_publish_permit(limiter).await {
+                warn!(%topic, "publish rejected: rate limit exceeded");
+                let _ = out_tx
+                    .send(Frame::Error {
+                        code: ErrorCode::RateLimited,
+                        message: "publish rate limit exceeded".to_string(),
+                    })
+                    .await;
+                return Ok(());
+            }
+        }
+
         if payload.len() > self.config.max_payload_bytes {
             warn!(%topic, len = payload.len(), "rejecting oversized payload");
             let _ = out_tx
@@ -360,6 +475,11 @@ impl ConnectionHandler {
 
     /// Handles a `REPLAY`: streams the topic's WAL history from `from` onto the
     /// topic's dedicated delivery stream.
+    #[tracing::instrument(
+        name = "topic::replay",
+        skip(self, out_tx, subscriptions),
+        fields(topic = %topic, from_id = from.as_u64())
+    )]
     async fn handle_replay(
         &self,
         topic: TopicName,
@@ -367,7 +487,7 @@ impl ConnectionHandler {
         out_tx: &mpsc::Sender<Frame>,
         subscriptions: &HashMap<TopicName, Subscription>,
     ) -> Result<(), ConnError> {
-        debug!(%topic, %from, "replay");
+        debug!("replay requested");
 
         // Replay needs a live subscription so it has a dedicated stream to
         // deliver on. A REPLAY without a prior SUBSCRIBE is a client error.
@@ -470,9 +590,14 @@ async fn delivery_writer_task(
 
 /// Waits on a subscription and forwards each live message as a `DELIVER` frame
 /// onto the topic's delivery channel.
+///
+/// `connection_id` labels the `messages_delivered_total` counter as the
+/// `subscriber_id`, so deliveries are attributable to the connection that
+/// received them.
 async fn forwarder_task(
     mut rx: tokio::sync::broadcast::Receiver<Arc<Message>>,
     delivery_tx: mpsc::Sender<Frame>,
+    connection_id: Uuid,
     cancel: CancellationToken,
 ) {
     use tokio::sync::broadcast::error::RecvError;
@@ -486,10 +611,12 @@ async fn forwarder_task(
                         topic: message.topic.clone(),
                         payload: message.payload.clone(),
                     };
+                    let topic = message.topic.clone();
                     // If the delivery channel is closed the stream is gone.
                     if delivery_tx.send(frame).await.is_err() {
                         return;
                     }
+                    broker_metrics::message_delivered(topic.as_str(), connection_id);
                 }
                 // This subscriber fell behind and lost `n` live messages. The
                 // client can recover them with REPLAY from its last ack; here we
@@ -547,6 +674,52 @@ async fn replay_task(
             },
             _ = cancel.cancelled() => return,
         }
+    }
+}
+
+/// Tries to acquire one publish permit from `limiter`, yielding once before
+/// giving up.
+///
+/// The rate limiter is non-blocking: a single poll tells us whether budget is
+/// available now. Tower replenishes the budget from a timer, so a permit that
+/// is unavailable this instant may become available imminently. Rather than
+/// reject on the very first `Pending`, we yield the task once — giving Tower's
+/// timer a chance to fire and any just-elapsed window to reset — then poll a
+/// second time. Still no permit means the connection is genuinely over budget.
+/// This is the deliberate "yield once, do not busy-spin" behaviour required by
+/// the rate-limit design.
+async fn acquire_publish_permit(limiter: &mut crate::rate_limit::PublishRateLimiter) -> bool {
+    if limiter.try_acquire().await {
+        return true;
+    }
+    tokio::task::yield_now().await;
+    limiter.try_acquire().await
+}
+
+/// Returns a static name for a frame's command type, for the
+/// `connection::handle_command` span's `command` field.
+fn command_name(frame: &Frame) -> &'static str {
+    match frame {
+        Frame::Subscribe { .. } => "SUBSCRIBE",
+        Frame::Publish { .. } => "PUBLISH",
+        Frame::Deliver { .. } => "DELIVER",
+        Frame::Error { .. } => "ERROR",
+        Frame::Ping => "PING",
+        Frame::Pong => "PONG",
+        Frame::Ack { .. } => "ACK",
+        Frame::Replay { .. } => "REPLAY",
+    }
+}
+
+/// Returns the topic a frame targets as a borrowed `&str`, or `""` for frames
+/// that carry no topic. Used as the `topic` field of the command span.
+fn frame_topic(frame: &Frame) -> &str {
+    match frame {
+        Frame::Subscribe { topic }
+        | Frame::Publish { topic, .. }
+        | Frame::Deliver { topic, .. }
+        | Frame::Replay { topic, .. } => topic.as_str(),
+        Frame::Error { .. } | Frame::Ping | Frame::Pong | Frame::Ack { .. } => "",
     }
 }
 
