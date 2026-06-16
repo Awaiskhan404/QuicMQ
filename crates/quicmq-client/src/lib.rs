@@ -147,6 +147,11 @@ impl QuicMQClient {
     /// # Errors
     ///
     /// Returns [`ClientError::ConnectionClosed`] if the connection has ended.
+    #[tracing::instrument(
+        name = "QuicMQClient::publish",
+        skip(self, payload),
+        fields(topic = %topic, payload_len = payload.len())
+    )]
     pub async fn publish(&self, topic: TopicName, payload: Bytes) -> Result<(), ClientError> {
         self.outbound
             .send(Frame::Publish { topic, payload })
@@ -160,6 +165,7 @@ impl QuicMQClient {
     /// # Errors
     ///
     /// Returns [`ClientError::ConnectionClosed`] if the connection has ended.
+    #[tracing::instrument(name = "QuicMQClient::subscribe", skip(self), fields(topic = %topic))]
     pub async fn subscribe(&self, topic: TopicName) -> Result<Subscriber, ClientError> {
         let (tx, rx) = mpsc::channel::<Message>(SUBSCRIBER_CAPACITY);
         self.routes.lock().await.insert(topic.clone(), tx);
