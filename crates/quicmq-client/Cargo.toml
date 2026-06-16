@@ -1,0 +1,17 @@
+[package]
+name = "quicmq-client"
+version = "0.1.0"
+edition = "2021"
+description = "Async Rust client library for quicmq"
+
+[dependencies]
+quicmq-core = { workspace = true }
+tokio = { workspace = true }
+quinn = { workspace = true }
+rustls = { workspace = true }
+bytes = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

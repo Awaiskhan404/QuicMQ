@@ -1,0 +1,18 @@
+[package]
+name = "quicmq-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Command-line pub/sub tool for quicmq"
+
+[[bin]]
+name = "quicmq"
+path = "src/main.rs"
+
+[dependencies]
+quicmq-core = { workspace = true }
+quicmq-client = { workspace = true }
+tokio = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

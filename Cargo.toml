@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/quicmq-core",
+    "crates/quicmq-broker",
+    "crates/quicmq-client",
+    "crates/quicmq-cli",
+]
+
+[workspace.dependencies]
+tokio       = { version = "1",  features = ["full"] }
+quinn       = "0.11"
+rustls      = { version = "0.23", default-features = false, features = ["ring"] }
+bytes       = "1"
+dashmap     = "6"
+thiserror   = "2"
+anyhow      = "1"
+tracing     = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde       = { version = "1", features = ["derive"] }
+tokio-util  = { version = "0.7", features = ["codec", "rt"] }
+rcgen       = "0.13"
+clap        = { version = "4", features = ["derive"] }
+
+# Internal crates
+quicmq-core   = { path = "crates/quicmq-core" }
+quicmq-client = { path = "crates/quicmq-client" }

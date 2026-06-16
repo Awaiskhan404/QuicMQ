@@ -1,0 +1,13 @@
+[package]
+name = "quicmq-core"
+version = "0.1.0"
+edition = "2021"
+description = "Shared types, wire protocol, and frame codec for quicmq"
+
+[dependencies]
+bytes = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
