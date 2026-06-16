@@ -1,0 +1,40 @@
+[package]
+name = "quicmq-bench"
+version = "0.1.0"
+edition = "2021"
+description = "Criterion benchmarks for quicmq's frame codec, WAL, and broker"
+publish = false
+
+[lib]
+name = "quicmq_bench"
+path = "src/lib.rs"
+# The lib holds only the bench harness; it has no criterion benchmarks itself,
+# so exclude it from `cargo bench` to keep criterion CLI flags from reaching a
+# libtest harness that does not understand them.
+bench = false
+
+[dependencies]
+quicmq-core = { workspace = true }
+quicmq-wal = { workspace = true }
+quicmq-broker = { workspace = true }
+quicmq-client = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+bytes = { workspace = true }
+tempfile = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+futures = { workspace = true }
+
+[[bench]]
+name = "frame_codec"
+harness = false
+
+[[bench]]
+name = "wal_throughput"
+harness = false
+
+[[bench]]
+name = "broker_publish_throughput"
+harness = false

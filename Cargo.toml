@@ -6,6 +6,7 @@ members = [
     "crates/quicmq-broker",
     "crates/quicmq-client",
     "crates/quicmq-cli",
+    "crates/quicmq-bench",
 ]
 
 [workspace.dependencies]
@@ -25,8 +26,15 @@ clap        = { version = "4", features = ["derive"] }
 crc32fast   = "1"
 futures     = "0.3"
 tempfile    = "3"
+uuid        = { version = "1", features = ["v4"] }
+metrics     = "0.24"
+metrics-exporter-prometheus = { version = "0.16", default-features = false }
+axum        = { version = "0.7", default-features = false, features = ["tokio", "http1"] }
+tower       = { version = "0.5", features = ["limit"] }
+criterion   = { version = "0.5", features = ["async_tokio"] }
 
 # Internal crates
 quicmq-core   = { path = "crates/quicmq-core" }
 quicmq-wal    = { path = "crates/quicmq-wal" }
+quicmq-broker = { path = "crates/quicmq-broker" }
 quicmq-client = { path = "crates/quicmq-client" }
