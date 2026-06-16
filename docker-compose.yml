@@ -1,0 +1,21 @@
+# Local development stack. Start with:
+#   docker compose up
+#
+# Note: the broker binary serves QUIC over UDP on 4242. The metrics endpoint
+# (port 9090) is only active when the broker is configured with a metrics
+# address; the published port is mapped here for convenience but is inert
+# unless metrics are enabled in BrokerConfig.
+services:
+  broker:
+    image: ghcr.io/awaiskhan404/quicmq:latest
+    ports:
+      - "4242:4242/udp"   # QUIC runs over UDP
+      - "9090:9090"       # metrics (inert unless enabled)
+    volumes:
+      - quicmq-wal:/data/quicmq-wal
+    environment:
+      - RUST_LOG=info
+    restart: unless-stopped
+
+volumes:
+  quicmq-wal:

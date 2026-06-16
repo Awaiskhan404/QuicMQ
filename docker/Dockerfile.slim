@@ -1,0 +1,35 @@
+# Maximally minimal image: a `scratch` base with a single statically linked
+# binary and nothing else — no shell, no libc, no package manager.
+#
+# This ONLY works because the binary is statically linked against musl
+# (x86_64-unknown-linux-musl). A glibc binary cannot run on `scratch`: it needs
+# the dynamic loader and shared libraries that `scratch` does not provide. Build
+# only for x86_64-unknown-linux-musl here; other targets will not produce a
+# self-contained binary and must use docker/Dockerfile instead.
+#
+# Build:
+#   docker build -f docker/Dockerfile.slim -t quicmq:slim .
+
+# Build stage — target musl for a fully static binary.
+FROM rust:1.82-slim AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends musl-tools \
+    && rm -rf /var/lib/apt/lists/*
+RUN rustup target add x86_64-unknown-linux-musl
+WORKDIR /build
+COPY . .
+RUN cargo build --release --target x86_64-unknown-linux-musl \
+    -p quicmq-broker -p quicmq-cli
+
+# Runtime stage — nothing but the binaries.
+FROM scratch
+COPY --from=builder \
+    /build/target/x86_64-unknown-linux-musl/release/quicmq-broker /quicmq-broker
+COPY --from=builder \
+    /build/target/x86_64-unknown-linux-musl/release/quicmq /quicmq
+
+# No WORKDIR/VOLUME tricks: `scratch` has no mkdir. The WAL directory is created
+# relative to the container's root; mount a volume at /quicmq-wal to persist it.
+EXPOSE 4242
+ENV RUST_LOG=info
+ENTRYPOINT ["/quicmq-broker"]
+CMD ["--addr", "0.0.0.0:4242"]

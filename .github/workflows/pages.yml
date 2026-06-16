@@ -1,0 +1,53 @@
+name: Pages
+
+# Deploy the static site under docs/ to GitHub Pages. Runs on pushes to main
+# that touch docs/, and after the release workflow completes (so the apt indexes
+# and any release-time docs changes are published).
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/**'
+      - '.github/workflows/pages.yml'
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+  workflow_dispatch:
+
+# Allow only one concurrent deployment; never cancel an in-progress one so a
+# half-published site is not left live.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  deploy:
+    name: deploy
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      # Plain HTML — no Jekyll processing. A `.nojekyll` marker keeps Pages from
+      # ignoring files and directories that start with an underscore.
+      - name: Disable Jekyll
+        run: touch docs/.nojekyll
+
+      - name: Upload docs artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

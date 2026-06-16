@@ -4,6 +4,20 @@ version = "0.1.0"
 edition = "2021"
 description = "QUIC pub/sub broker server and library for quicmq"
 
+[package.metadata.deb]
+maintainer = "Awais Khan <contact@awaiskhan.com.pk>"
+copyright = "2026 Awais Khan"
+license-file = ["../../LICENSE", "0"]
+extended-description = "A message broker built on QUIC."
+depends = "$auto"
+section = "net"
+priority = "optional"
+assets = [
+    ["../../target/release/quicmq-broker", "usr/bin/", "755"],
+    ["../../target/release/quicmq", "usr/bin/", "755"],
+    ["../../README.md", "usr/share/doc/quicmq/README.md", "644"],
+]
+
 [lib]
 name = "quicmq_broker"
 path = "src/lib.rs"

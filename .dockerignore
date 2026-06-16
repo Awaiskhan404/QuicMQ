@@ -1,0 +1,9 @@
+# Keep the build context small: the Dockerfiles COPY . . then build from source.
+target/
+.git/
+.github/
+docs/
+*.md
+!README.md
+quicmq-wal/
+Formula/

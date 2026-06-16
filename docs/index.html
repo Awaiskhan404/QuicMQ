@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>quicmq — message broker on QUIC</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --panel: #161b22;
+      --border: #30363d;
+      --text: #c9d1d9;
+      --muted: #8b949e;
+      --accent: #58a6ff;
+      --code-bg: #010409;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    }
+    main {
+      max-width: 760px;
+      margin: 0 auto;
+      padding: 48px 20px 80px;
+    }
+    h1 { font-size: 2.4rem; margin: 0 0 4px; }
+    h2 {
+      font-size: 1.3rem;
+      margin: 40px 0 12px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--border);
+    }
+    .lead { color: var(--muted); font-size: 1.1rem; margin: 0 0 8px; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    pre {
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 14px 16px;
+      overflow-x: auto;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.9rem;
+    }
+    p code, li code {
+      background: var(--panel);
+      padding: 2px 5px;
+      border-radius: 4px;
+    }
+
+    /* Pure-CSS tabs: radio inputs + :checked, no JavaScript. */
+    .tabs { margin-top: 8px; }
+    .tabs input[type="radio"] { position: absolute; opacity: 0; }
+    .tab-labels {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    .tab-labels label {
+      cursor: pointer;
+      padding: 6px 12px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      color: var(--muted);
+      font-size: 0.9rem;
+      user-select: none;
+    }
+    .tab-panel { display: none; }
+    /* Show the panel matching the checked radio. */
+    #t-mac:checked    ~ .tab-labels label[for="t-mac"],
+    #t-ubuntu:checked ~ .tab-labels label[for="t-ubuntu"],
+    #t-linux:checked  ~ .tab-labels label[for="t-linux"],
+    #t-docker:checked ~ .tab-labels label[for="t-docker"],
+    #t-source:checked ~ .tab-labels label[for="t-source"] {
+      color: var(--text);
+      border-color: var(--accent);
+    }
+    #t-mac:checked    ~ #p-mac,
+    #t-ubuntu:checked ~ #p-ubuntu,
+    #t-linux:checked  ~ #p-linux,
+    #t-docker:checked ~ #p-docker,
+    #t-source:checked ~ #p-source { display: block; }
+
+    footer { margin-top: 56px; color: var(--muted); font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>quicmq</h1>
+    <p class="lead">A message broker built on QUIC. Each topic subscription is an
+      independent QUIC stream — a slow consumer on topic A cannot stall messages
+      on topic B.</p>
+
+    <h2>Install</h2>
+    <div class="tabs">
+      <input type="radio" name="install" id="t-mac" checked>
+      <input type="radio" name="install" id="t-ubuntu">
+      <input type="radio" name="install" id="t-linux">
+      <input type="radio" name="install" id="t-docker">
+      <input type="radio" name="install" id="t-source">
+
+      <div class="tab-labels">
+        <label for="t-mac">macOS</label>
+        <label for="t-ubuntu">Ubuntu/Debian</label>
+        <label for="t-linux">Linux (any)</label>
+        <label for="t-docker">Docker</label>
+        <label for="t-source">Source</label>
+      </div>
+
+      <div class="tab-panel" id="p-mac">
+<pre><code>brew tap awaiskhan404/quicmq
+brew install quicmq</code></pre>
+      </div>
+
+      <div class="tab-panel" id="p-ubuntu">
+<pre><code>curl -fsSL https://awaiskhan404.github.io/quicmq/apt/setup.sh | sh</code></pre>
+      </div>
+
+      <div class="tab-panel" id="p-linux">
+<pre><code>curl -fsSL https://awaiskhan404.github.io/quicmq/install.sh | sh</code></pre>
+      </div>
+
+      <div class="tab-panel" id="p-docker">
+<pre><code>docker run --rm -p 4242:4242/udp ghcr.io/awaiskhan404/quicmq:latest</code></pre>
+      </div>
+
+      <div class="tab-panel" id="p-source">
+<pre><code>git clone https://github.com/Awaiskhan404/quicmq
+cargo install --path quicmq/crates/quicmq-broker
+cargo install --path quicmq/crates/quicmq-cli</code></pre>
+      </div>
+    </div>
+
+    <h2>Quick start</h2>
+    <p>Start the broker (generates a self-signed certificate for local
+      development if none is configured):</p>
+<pre><code>quicmq-broker --addr 127.0.0.1:4242</code></pre>
+
+    <p>Subscribe to a topic:</p>
+<pre><code>quicmq sub orders --addr 127.0.0.1:4242</code></pre>
+
+    <p>Publish a message from another terminal:</p>
+<pre><code>quicmq pub orders "hello" --addr 127.0.0.1:4242</code></pre>
+
+    <footer>
+      <a href="https://github.com/Awaiskhan404/quicmq">GitHub repository</a> ·
+      <a href="https://github.com/Awaiskhan404/quicmq/blob/main/README.md">README</a>
+    </footer>
+  </main>
+</body>
+</html>
