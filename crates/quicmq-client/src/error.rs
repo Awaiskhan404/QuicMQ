@@ -32,4 +32,9 @@ pub enum ClientError {
     /// An error occurred while reading or writing protocol frames.
     #[error("protocol error: {0}")]
     Protocol(#[from] quicmq_core::ProtocolError),
+
+    /// A value passed to a convenience publisher (such as
+    /// [`crate::QuicMQClient::publish_json`]) could not be serialized.
+    #[error("failed to serialize message payload: {0}")]
+    Serialize(String),
 }

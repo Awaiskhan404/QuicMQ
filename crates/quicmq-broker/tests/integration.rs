@@ -918,6 +918,251 @@ async fn slow_subscriber_on_topic_a_does_not_delay_subscriber_on_topic_b() {
     broker.shutdown().await;
 }
 
+// ──────────────────────────────────────────────────────────────────────────
+// Phase 5: content types and message priority.
+// ──────────────────────────────────────────────────────────────────────────
+
+use quicmq_client::{MessageContentType, MessagePriority};
+
+// Strict cross-priority ordering (Critical before High before Normal before Low
+// when several are simultaneously queued) is a property of the per-subscriber
+// forwarder's biased drain. It is tested deterministically as a unit test of
+// that forwarder in `connection.rs`, where the four channels can be pre-loaded
+// before the drain runs — an end-to-end test cannot force that simultaneity
+// without racing the eager forwarder. These integration tests cover the
+// observable end-to-end properties: same-priority FIFO order, and that priority
+// and content type survive the broker, the WAL, and a restart.
+
+#[tokio::test]
+async fn same_priority_messages_delivered_in_arrival_order() {
+    let broker = TestBroker::start().await;
+    let publisher = broker.connect().await;
+    let consumer = broker.connect().await;
+    let mut sub = consumer.subscribe(topic("t")).await.expect("subscribe");
+
+    publisher
+        .publish_typed(
+            topic("t"),
+            Bytes::from_static(b"prime"),
+            MessageContentType::Raw,
+            MessagePriority::Normal,
+        )
+        .await
+        .expect("prime");
+    assert_eq!(
+        next_within(&mut sub).await.payload,
+        Bytes::from_static(b"prime")
+    );
+
+    // Ten Normal messages: same priority means strict arrival (FIFO) order.
+    for i in 0..10u32 {
+        publisher
+            .publish_typed(
+                topic("t"),
+                Bytes::copy_from_slice(&i.to_be_bytes()),
+                MessageContentType::Raw,
+                MessagePriority::Normal,
+            )
+            .await
+            .expect("publish");
+    }
+    for i in 0..10u32 {
+        let msg = next_within(&mut sub).await;
+        assert_eq!(msg.payload, Bytes::copy_from_slice(&i.to_be_bytes()));
+    }
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn priority_survives_wal_and_replay() {
+    let broker = TestBroker::start().await;
+    let publisher = broker.connect().await;
+    publisher
+        .publish_typed(
+            topic("orders"),
+            Bytes::from_static(b"crit"),
+            MessageContentType::Raw,
+            MessagePriority::Critical,
+        )
+        .await
+        .expect("publish");
+    publisher.flush().await.expect("flush");
+
+    let consumer = broker.connect().await;
+    let mut sub = consumer
+        .subscribe(topic("orders"))
+        .await
+        .expect("subscribe");
+    consumer
+        .replay(topic("orders"), MessageId(0))
+        .await
+        .expect("replay");
+
+    let msg = next_within(&mut sub).await;
+    assert_eq!(msg.payload, Bytes::from_static(b"crit"));
+    assert_eq!(msg.priority, MessagePriority::Critical);
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn content_type_preserved_through_broker() {
+    let broker = TestBroker::start().await;
+    let publisher = broker.connect().await;
+    let consumer = broker.connect().await;
+    let mut sub = consumer.subscribe(topic("t")).await.expect("subscribe");
+
+    publisher
+        .publish_typed(
+            topic("t"),
+            Bytes::from_static(b"\x01\x02"),
+            MessageContentType::Cbor,
+            MessagePriority::Normal,
+        )
+        .await
+        .expect("publish");
+
+    let msg = next_within(&mut sub).await;
+    assert_eq!(msg.content_type, MessageContentType::Cbor);
+    assert_eq!(msg.payload, Bytes::from_static(b"\x01\x02"));
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn content_type_in_wal_survives_restart() {
+    let broker = TestBroker::start().await;
+    let publisher = broker.connect().await;
+    publisher
+        .publish_typed(
+            topic("orders"),
+            Bytes::from_static(b"avro-bytes"),
+            MessageContentType::Avro,
+            MessagePriority::High,
+        )
+        .await
+        .expect("publish");
+    publisher.flush().await.expect("flush");
+    drop(publisher);
+
+    let broker = broker.restart().await;
+    let consumer = broker.connect().await;
+    let mut sub = consumer
+        .subscribe(topic("orders"))
+        .await
+        .expect("subscribe");
+    consumer
+        .replay(topic("orders"), MessageId(0))
+        .await
+        .expect("replay");
+
+    let msg = next_within(&mut sub).await;
+    assert_eq!(msg.content_type, MessageContentType::Avro);
+    assert_eq!(msg.priority, MessagePriority::High);
+    assert_eq!(msg.payload, Bytes::from_static(b"avro-bytes"));
+    broker.shutdown().await;
+}
+
+// ── Step 7: client API ────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn client_publish_typed_sends_correct_content_type() {
+    let broker = TestBroker::start().await;
+    let publisher = broker.connect().await;
+    let consumer = broker.connect().await;
+    let mut sub = consumer.subscribe(topic("t")).await.expect("subscribe");
+
+    publisher
+        .publish_typed(
+            topic("t"),
+            Bytes::from_static(b"x"),
+            MessageContentType::Protobuf,
+            MessagePriority::Normal,
+        )
+        .await
+        .expect("publish");
+    let msg = next_within(&mut sub).await;
+    assert_eq!(msg.content_type, MessageContentType::Protobuf);
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_publish_json_sets_json_content_type() {
+    let broker = TestBroker::start().await;
+    let publisher = broker.connect().await;
+    let consumer = broker.connect().await;
+    let mut sub = consumer.subscribe(topic("t")).await.expect("subscribe");
+
+    let value = serde_json::json!({ "temp": 23.4 });
+    publisher
+        .publish_json(topic("t"), &value, MessagePriority::Normal)
+        .await
+        .expect("publish json");
+    let msg = next_within(&mut sub).await;
+    assert_eq!(msg.content_type, MessageContentType::Json);
+    let decoded: serde_json::Value = serde_json::from_slice(&msg.payload).expect("valid json");
+    assert_eq!(decoded, value);
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_subscriber_receives_content_type() {
+    let broker = TestBroker::start().await;
+    let publisher = broker.connect().await;
+    let consumer = broker.connect().await;
+    let mut sub = consumer.subscribe(topic("t")).await.expect("subscribe");
+
+    publisher
+        .publish_typed(
+            topic("t"),
+            Bytes::from_static(b"can"),
+            MessageContentType::CanFrame,
+            MessagePriority::Normal,
+        )
+        .await
+        .expect("publish");
+    let msg = next_within(&mut sub).await;
+    assert_eq!(msg.content_type, MessageContentType::CanFrame);
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_subscriber_receives_priority() {
+    let broker = TestBroker::start().await;
+    let publisher = broker.connect().await;
+    let consumer = broker.connect().await;
+    let mut sub = consumer.subscribe(topic("t")).await.expect("subscribe");
+
+    publisher
+        .publish_typed(
+            topic("t"),
+            Bytes::from_static(b"hi"),
+            MessageContentType::Raw,
+            MessagePriority::High,
+        )
+        .await
+        .expect("publish");
+    let msg = next_within(&mut sub).await;
+    assert_eq!(msg.priority, MessagePriority::High);
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_publish_default_is_raw_normal() {
+    let broker = TestBroker::start().await;
+    let publisher = broker.connect().await;
+    let consumer = broker.connect().await;
+    let mut sub = consumer.subscribe(topic("t")).await.expect("subscribe");
+
+    // The plain `publish` must default to Raw content and Normal priority.
+    publisher
+        .publish(topic("t"), Bytes::from_static(b"x"))
+        .await
+        .expect("publish");
+    let msg = next_within(&mut sub).await;
+    assert_eq!(msg.content_type, MessageContentType::Raw);
+    assert_eq!(msg.priority, MessagePriority::Normal);
+    broker.shutdown().await;
+}
+
 /// Encodes a SUBSCRIBE frame for `topic` at the wire level.
 fn encode_subscribe(topic: &str) -> Vec<u8> {
     let bytes = topic.as_bytes();
@@ -945,10 +1190,12 @@ async fn read_one_deliver(recv: &mut quinn::RecvStream) -> (TopicName, Bytes) {
     let mut payload = vec![0u8; len];
     recv.read_exact(&mut payload).await.expect("read payload");
 
-    // DELIVER payload: [u64 msg_id][u16 topic_len][topic][body]
+    // DELIVER payload (protocol v2):
+    // [u64 msg_id][u16 topic_len][topic][u8 content_type][u8 priority][body]
     let topic_len = u16::from_be_bytes([payload[8], payload[9]]) as usize;
     let topic_str = std::str::from_utf8(&payload[10..10 + topic_len]).expect("utf8 topic");
     let topic = TopicName::new(topic_str).expect("valid topic");
-    let body = Bytes::copy_from_slice(&payload[10 + topic_len..]);
+    // Skip the content_type and priority bytes that precede the body.
+    let body = Bytes::copy_from_slice(&payload[10 + topic_len + 2..]);
     (topic, body)
 }

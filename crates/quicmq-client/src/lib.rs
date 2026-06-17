@@ -26,12 +26,16 @@ mod error;
 pub use config::ClientConfig;
 pub use error::ClientError;
 
+// Re-export the protocol enums so callers can set content type and priority
+// without depending on quicmq-core directly.
+pub use quicmq_core::{ContentType as MessageContentType, Priority as MessagePriority};
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use quicmq_core::codec::{read_frame, write_frame};
-use quicmq_core::{Frame, Message, MessageId, ProtocolError, TopicName};
+use quicmq_core::{ContentType, Frame, Message, MessageId, Priority, ProtocolError, TopicName};
 use tokio::sync::{mpsc, Mutex, Notify};
 use tracing::{debug, warn};
 
@@ -137,26 +141,129 @@ impl QuicMQClient {
         })
     }
 
-    /// Publishes `payload` to `topic`.
+    /// Publishes `payload` to `topic` with the default content type
+    /// ([`ContentType::Raw`]) and priority ([`Priority::Normal`]).
     ///
-    /// Delivery is fire-and-forget from the client's perspective in Phase 1:
-    /// this returns once the frame is queued for the writer task. If the broker
-    /// rejects the publish (for example, an oversized payload) it replies with
-    /// an `ERROR` frame, surfaced via [`next_error`](Self::next_error).
+    /// Delivery is fire-and-forget from the client's perspective: this returns
+    /// once the frame is queued for the writer task. If the broker rejects the
+    /// publish (for example, an oversized payload) it replies with an `ERROR`
+    /// frame, surfaced via [`next_error`](Self::next_error).
     ///
     /// # Errors
     ///
     /// Returns [`ClientError::ConnectionClosed`] if the connection has ended.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn run(client: quicmq_client::QuicMQClient) -> Result<(), quicmq_client::ClientError> {
+    /// use bytes::Bytes;
+    /// use quicmq_core::TopicName;
+    ///
+    /// let topic = TopicName::new("sensors.temp").expect("valid topic");
+    /// client.publish(topic, Bytes::from_static(b"23.4")).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     #[tracing::instrument(
         name = "QuicMQClient::publish",
         skip(self, payload),
         fields(topic = %topic, payload_len = payload.len())
     )]
     pub async fn publish(&self, topic: TopicName, payload: Bytes) -> Result<(), ClientError> {
+        self.publish_typed(topic, payload, ContentType::default(), Priority::default())
+            .await
+    }
+
+    /// Publishes `payload` to `topic` with an explicit content type and priority.
+    ///
+    /// The broker stores and forwards `content_type` unchanged; subscribers
+    /// inspect it to choose a deserializer. `priority` controls delivery order:
+    /// within a topic, higher-priority messages are delivered first, and
+    /// [`Priority::Critical`] is fsynced immediately rather than batched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::ConnectionClosed`] if the connection has ended.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn run(client: quicmq_client::QuicMQClient) -> Result<(), quicmq_client::ClientError> {
+    /// use bytes::Bytes;
+    /// use quicmq_client::{MessageContentType, MessagePriority};
+    /// use quicmq_core::TopicName;
+    ///
+    /// let topic = TopicName::new("vehicle.brake").expect("valid topic");
+    /// client
+    ///     .publish_typed(
+    ///         topic,
+    ///         Bytes::from_static(&[0xDE]),
+    ///         MessageContentType::CanFrame,
+    ///         MessagePriority::Critical,
+    ///     )
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[tracing::instrument(
+        name = "QuicMQClient::publish_typed",
+        skip(self, payload),
+        fields(topic = %topic, payload_len = payload.len(), %content_type, ?priority)
+    )]
+    pub async fn publish_typed(
+        &self,
+        topic: TopicName,
+        payload: Bytes,
+        content_type: ContentType,
+        priority: Priority,
+    ) -> Result<(), ClientError> {
         self.outbound
-            .send(Frame::Publish { topic, payload })
+            .send(Frame::Publish {
+                topic,
+                content_type,
+                priority,
+                payload,
+            })
             .await
             .map_err(|_| ClientError::ConnectionClosed)
+    }
+
+    /// Convenience: serializes `value` to JSON and publishes it with
+    /// [`ContentType::Json`] and the given `priority`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Serialize`] if `value` cannot be serialized, or
+    /// [`ClientError::ConnectionClosed`] if the connection has ended.
+    pub async fn publish_json<T: serde::Serialize>(
+        &self,
+        topic: TopicName,
+        value: &T,
+        priority: Priority,
+    ) -> Result<(), ClientError> {
+        let bytes = serde_json::to_vec(value).map_err(|e| ClientError::Serialize(e.to_string()))?;
+        self.publish_typed(topic, Bytes::from(bytes), ContentType::Json, priority)
+            .await
+    }
+
+    /// Convenience: publishes already-encoded Protobuf `payload` with
+    /// [`ContentType::Protobuf`] and the given `priority`.
+    ///
+    /// The client does not encode Protobuf itself — the caller supplies the
+    /// serialized bytes — it only tags the content type for subscribers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::ConnectionClosed`] if the connection has ended.
+    pub async fn publish_protobuf(
+        &self,
+        topic: TopicName,
+        payload: Bytes,
+        priority: Priority,
+    ) -> Result<(), ClientError> {
+        self.publish_typed(topic, payload, ContentType::Protobuf, priority)
+            .await
     }
 
     /// Subscribes to `topic` and returns a [`Subscriber`] that yields its
@@ -321,8 +428,14 @@ async fn control_reader_task(
 ) {
     loop {
         match read_frame(&mut recv).await {
-            Ok(Frame::Deliver { id, topic, payload }) => {
-                route_delivery(&routes, id, topic, payload).await;
+            Ok(Frame::Deliver {
+                msg_id,
+                topic,
+                content_type,
+                priority,
+                payload,
+            }) => {
+                route_delivery(&routes, msg_id, topic, content_type, priority, payload).await;
             }
             Ok(Frame::Error { code, message }) => {
                 warn!(?code, %message, "broker reported error");
@@ -384,8 +497,14 @@ async fn acceptor_task(connection: quinn::Connection, routes: Routes) {
 async fn delivery_reader_task(mut recv: quinn::RecvStream, routes: Routes) {
     loop {
         match read_frame(&mut recv).await {
-            Ok(Frame::Deliver { id, topic, payload }) => {
-                route_delivery(&routes, id, topic, payload).await;
+            Ok(Frame::Deliver {
+                msg_id,
+                topic,
+                content_type,
+                priority,
+                payload,
+            }) => {
+                route_delivery(&routes, msg_id, topic, content_type, priority, payload).await;
             }
             // The delivery stream carries only DELIVER frames; anything else is
             // protocol noise we ignore without tearing the stream down.
@@ -403,8 +522,15 @@ async fn delivery_reader_task(mut recv: quinn::RecvStream, routes: Routes) {
 }
 
 /// Routes one delivered message to its topic's subscriber channel.
-async fn route_delivery(routes: &Routes, id: MessageId, topic: TopicName, payload: Bytes) {
-    let message = Message::new(id, topic.clone(), payload, 0);
+async fn route_delivery(
+    routes: &Routes,
+    id: MessageId,
+    topic: TopicName,
+    content_type: ContentType,
+    priority: Priority,
+    payload: Bytes,
+) {
+    let message = Message::new(id, topic.clone(), content_type, priority, payload, 0);
     let sender = routes.lock().await.get(&topic).cloned();
     if let Some(sender) = sender {
         // A full subscriber channel means the application is not consuming fast

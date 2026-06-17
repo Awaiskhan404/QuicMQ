@@ -53,17 +53,22 @@ impl Broker {
         // Resume the id sequence from the WAL so ids stay unique across restarts.
         let start_id = Registry::next_id_from_wal(&config.wal_dir).await?;
 
+        // The registry's batched WAL writers attach to this token, so it must be
+        // created before the registry rather than inline in the struct literal.
+        let cancel = CancellationToken::new();
         let registry = Arc::new(Registry::new(
-            config.topic_channel_capacity,
+            config.priority_channel_capacity,
             config.wal_dir.clone(),
             config.max_segment_bytes,
+            config.batch.clone(),
+            cancel.clone(),
             start_id,
         ));
         Ok(Self {
             endpoint,
             registry,
             config: Arc::new(config),
-            cancel: CancellationToken::new(),
+            cancel,
         })
     }
 
