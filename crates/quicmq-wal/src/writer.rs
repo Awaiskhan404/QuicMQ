@@ -10,7 +10,7 @@ use tracing::debug;
 use crate::config::WalConfig;
 use crate::entry::encode_entry;
 use crate::error::WalError;
-use crate::segment::{scan_segments, segment_path, SegmentId};
+use crate::segment::{scan_segments, segment_path, SegmentId, WAL_FORMAT_VERSION};
 
 /// Appends messages to the write-ahead log.
 ///
@@ -56,14 +56,18 @@ impl WalWriter {
             .append(true)
             .open(&path)
             .await?;
-        let active_len = file.metadata().await?.len();
+        let existing_len = file.metadata().await?.len();
+        let mut file = BufWriter::new(file);
+        // A brand-new (empty) segment needs its format version byte written
+        // before any entry. An existing segment already carries it.
+        let active_len = write_version_if_empty(&mut file, existing_len).await?;
         debug!(?path, active_id, active_len, "wal writer opened");
 
         Ok(Self {
             dir: config.dir,
             max_segment_bytes: config.max_segment_bytes,
             active_id,
-            file: BufWriter::new(file),
+            file,
             active_len,
         })
     }
@@ -135,8 +139,27 @@ impl WalWriter {
             .await?;
         debug!(?path, next_id, "wal rotated to new segment");
         self.active_id = next_id;
-        self.file = BufWriter::new(file);
-        self.active_len = 0;
+        let mut file = BufWriter::new(file);
+        // The fresh segment is empty, so it always gets a version byte.
+        self.active_len = write_version_if_empty(&mut file, 0).await?;
+        self.file = file;
         Ok(())
+    }
+}
+
+/// Writes the [`WAL_FORMAT_VERSION`] byte to `file` when the segment is empty,
+/// returning the segment length to track from. For an existing non-empty
+/// segment the version byte is already present and `existing_len` is returned
+/// unchanged.
+async fn write_version_if_empty(
+    file: &mut BufWriter<File>,
+    existing_len: u64,
+) -> Result<u64, WalError> {
+    if existing_len == 0 {
+        file.write_all(&[WAL_FORMAT_VERSION]).await?;
+        file.flush().await?;
+        Ok(1)
+    } else {
+        Ok(existing_len)
     }
 }

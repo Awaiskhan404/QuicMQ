@@ -1,29 +1,44 @@
 //! Binary encoding of a single WAL entry.
 //!
+//! # Format version 2 (Phase 5)
+//!
 //! Each entry is laid out as (all integers big-endian):
 //!
 //! ```text
 //! [u32 crc32]        checksum of everything that follows
 //! [u64 msg_id]
 //! [u64 timestamp_ms]
+//! [u8  content_type] ContentType::as_u8()
+//! [u8  priority]     Priority::as_u8()
 //! [u16 topic_len]
 //! [u8 * topic_len]   UTF-8 topic name
 //! [u32 payload_len]
 //! [u8 * payload_len] raw payload bytes
 //! ```
 //!
+//! # Format version 1 (Phase 2–4, no longer written)
+//!
+//! ```text
+//! [u32 crc32][u64 msg_id][u64 timestamp_ms][u16 topic_len][topic][u32 payload_len][payload]
+//! ```
+//!
+//! Version 1 lacked the `content_type` and `priority` bytes. A segment file's
+//! leading version byte (see [`crate::segment`]) distinguishes the two; this
+//! module only ever decodes version-2 entry bodies.
+//!
 //! The CRC covers the body — every byte after the CRC field itself — so a
 //! truncated or bit-flipped entry is detected on read-back.
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use quicmq_core::{Message, MessageId, TopicName};
+use quicmq_core::{ContentType, Message, MessageId, Priority, TopicName};
 
 use crate::error::WalError;
 
 /// The size of the fixed-position fields that always precede variable data:
-/// `crc(4) + msg_id(8) + timestamp(8) + topic_len(2)`. Used to validate that a
-/// buffer holds at least an entry's fixed prefix before parsing.
-const FIXED_PREFIX: usize = 4 + 8 + 8 + 2;
+/// `crc(4) + msg_id(8) + timestamp(8) + content_type(1) + priority(1) +
+/// topic_len(2)`. Used to validate that a buffer holds at least an entry's
+/// fixed prefix before parsing.
+const FIXED_PREFIX: usize = 4 + 8 + 8 + 1 + 1 + 2;
 
 /// Encodes `msg` into a complete WAL entry, CRC included.
 ///
@@ -34,10 +49,12 @@ pub fn encode_entry(msg: &Message) -> Bytes {
 
     // Body = everything the CRC covers. Build it first, checksum it, then
     // prepend the CRC.
-    let body_len = 8 + 8 + 2 + topic.len() + 4 + payload.len();
+    let body_len = 8 + 8 + 1 + 1 + 2 + topic.len() + 4 + payload.len();
     let mut body = BytesMut::with_capacity(body_len);
     body.put_u64(msg.id.as_u64());
     body.put_u64(msg.timestamp);
+    body.put_u8(msg.content_type.as_u8());
+    body.put_u8(msg.priority.as_u8());
     // A `TopicName` is at most 255 bytes, so this cast never truncates.
     body.put_u16(topic.len() as u16);
     body.put_slice(topic);
@@ -85,7 +102,9 @@ pub fn decode_entry(buf: &[u8], segment_offset: u64) -> Result<Decoded, WalError
     }
 
     // Peek the topic length to learn the total fixed size, without consuming.
-    let topic_len = u16::from_be_bytes([buf[20], buf[21]]) as usize;
+    // It sits right after crc(4) + msg_id(8) + timestamp(8) + content_type(1) +
+    // priority(1) = 22 bytes.
+    let topic_len = u16::from_be_bytes([buf[22], buf[23]]) as usize;
     let header_len = FIXED_PREFIX + topic_len + 4; // + payload_len field
     if buf.len() < header_len {
         return Ok(Decoded::Incomplete);
@@ -121,6 +140,8 @@ pub fn decode_entry(buf: &[u8], segment_offset: u64) -> Result<Decoded, WalError
     let mut cursor = &buf[4..total];
     let msg_id = MessageId(cursor.get_u64());
     let timestamp = cursor.get_u64();
+    let content_type = ContentType::try_from(cursor.get_u8())?;
+    let priority = Priority::try_from(cursor.get_u8())?;
     let _topic_len = cursor.get_u16(); // already known
     let topic_bytes = &cursor[..topic_len];
     cursor.advance(topic_len);
@@ -131,7 +152,7 @@ pub fn decode_entry(buf: &[u8], segment_offset: u64) -> Result<Decoded, WalError
     let topic = TopicName::new(topic_str)?;
 
     Ok(Decoded::Entry {
-        message: Message::new(msg_id, topic, payload, timestamp),
+        message: Message::new(msg_id, topic, content_type, priority, payload, timestamp),
         consumed: total,
     })
 }
@@ -144,6 +165,8 @@ mod tests {
         Message::new(
             MessageId(id),
             TopicName::new(topic).expect("valid topic"),
+            ContentType::default(),
+            Priority::default(),
             Bytes::copy_from_slice(payload),
             1234,
         )

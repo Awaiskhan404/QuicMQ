@@ -29,16 +29,34 @@ mod tests {
 
     use bytes::Bytes;
     use futures::StreamExt;
-    use quicmq_core::{Message, MessageId, TopicName};
+    use quicmq_core::{ContentType, Message, MessageId, Priority, TopicName};
     use tempfile::TempDir;
     use tokio::fs;
 
     use super::*;
 
     fn message(id: u64, topic: &str, payload: &[u8]) -> Message {
+        message_typed(
+            id,
+            topic,
+            payload,
+            ContentType::default(),
+            Priority::default(),
+        )
+    }
+
+    fn message_typed(
+        id: u64,
+        topic: &str,
+        payload: &[u8],
+        content_type: ContentType,
+        priority: Priority,
+    ) -> Message {
         Message::new(
             MessageId(id),
             TopicName::new(topic).expect("valid topic"),
+            content_type,
+            priority,
             Bytes::copy_from_slice(payload),
             id, // use id as a stand-in timestamp for determinism
         )
@@ -353,5 +371,135 @@ mod tests {
             .await
             .expect("highest_id ok despite corrupt earlier segment");
         assert_eq!(highest, Some(MessageId(5)));
+    }
+
+    #[tokio::test]
+    async fn wal_entry_includes_content_type_and_priority() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut writer = WalWriter::open(WalConfig::new(dir.path()))
+            .await
+            .expect("writer opens");
+        let msg = message_typed(
+            0,
+            "vehicle.brake",
+            b"0xDE",
+            ContentType::CanFrame,
+            Priority::Critical,
+        );
+        writer.append(&msg).await.expect("append");
+        writer.flush().await.expect("flush");
+
+        let read = collect_from(dir.path(), 0).await;
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].content_type, ContentType::CanFrame);
+        assert_eq!(read[0].priority, Priority::Critical);
+    }
+
+    #[tokio::test]
+    async fn wal_reader_returns_correct_content_type() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut writer = WalWriter::open(WalConfig::new(dir.path()))
+            .await
+            .expect("writer opens");
+        for (i, ct) in [ContentType::Json, ContentType::Cbor, ContentType::DdsCdr]
+            .into_iter()
+            .enumerate()
+        {
+            let msg = message_typed(i as u64, "t", b"x", ct, Priority::Normal);
+            writer.append(&msg).await.expect("append");
+        }
+        writer.flush().await.expect("flush");
+
+        let read = collect_from(dir.path(), 0).await;
+        let cts: Vec<ContentType> = read.iter().map(|m| m.content_type).collect();
+        assert_eq!(
+            cts,
+            vec![ContentType::Json, ContentType::Cbor, ContentType::DdsCdr]
+        );
+    }
+
+    #[tokio::test]
+    async fn wal_reader_returns_correct_priority() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut writer = WalWriter::open(WalConfig::new(dir.path()))
+            .await
+            .expect("writer opens");
+        for (i, p) in [
+            Priority::Critical,
+            Priority::High,
+            Priority::Normal,
+            Priority::Low,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let msg = message_typed(i as u64, "t", b"x", ContentType::Raw, p);
+            writer.append(&msg).await.expect("append");
+        }
+        writer.flush().await.expect("flush");
+
+        let read = collect_from(dir.path(), 0).await;
+        let ps: Vec<Priority> = read.iter().map(|m| m.priority).collect();
+        assert_eq!(
+            ps,
+            vec![
+                Priority::Critical,
+                Priority::High,
+                Priority::Normal,
+                Priority::Low
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn wal_reader_rejects_old_format_segment() {
+        let dir = TempDir::new().expect("tempdir");
+        // Write a real v2 segment, then overwrite its version byte with the old
+        // 0x01 format marker to simulate a segment from Phase 2–4.
+        let mut writer = WalWriter::open(WalConfig::new(dir.path()))
+            .await
+            .expect("writer opens");
+        writer.append(&message(0, "t", b"x")).await.expect("append");
+        writer.flush().await.expect("flush");
+        drop(writer);
+
+        let path = dir.path().join("0000000000000000.wal");
+        let mut bytes = fs::read(&path).await.expect("read segment");
+        assert_eq!(bytes[0], super::segment::WAL_FORMAT_VERSION);
+        bytes[0] = 0x01; // old format
+        fs::write(&path, &bytes).await.expect("write segment");
+
+        let mut reader = WalReader::open(dir.path()).await.expect("reader opens");
+        let stream = reader
+            .read_from(MessageId(0))
+            .await
+            .expect("stream constructed");
+        futures::pin_mut!(stream);
+        let first = stream.next().await.expect("an item");
+        assert!(matches!(
+            first,
+            Err(WalError::UnsupportedVersion {
+                found: 0x01,
+                expected: 0x02
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn wal_highest_id_works_with_new_format() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut writer = WalWriter::open(WalConfig::new(dir.path()))
+            .await
+            .expect("writer opens");
+        for i in [2u64, 5, 11] {
+            let msg = message_typed(i, "t", b"x", ContentType::Json, Priority::High);
+            writer.append(&msg).await.expect("append");
+        }
+        writer.flush().await.expect("flush");
+
+        let highest = WalReader::highest_id(dir.path())
+            .await
+            .expect("highest_id ok");
+        assert_eq!(highest, Some(MessageId(11)));
     }
 }

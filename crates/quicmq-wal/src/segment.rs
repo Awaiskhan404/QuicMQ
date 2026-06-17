@@ -14,6 +14,15 @@ use crate::error::WalError;
 /// A monotonically increasing segment identifier.
 pub type SegmentId = u64;
 
+/// The WAL format version this build writes and reads.
+///
+/// Every segment file begins with a single version byte. Phase 5 introduced the
+/// per-entry `content_type` and `priority` fields, bumping the format from
+/// version 1 (`0x01`, Phase 2–4) to version 2 (`0x02`). A reader that opens a
+/// segment whose first byte is anything other than [`WAL_FORMAT_VERSION`]
+/// returns [`WalError::UnsupportedVersion`].
+pub const WAL_FORMAT_VERSION: u8 = 0x02;
+
 /// Returns the file name for `segment_id`, e.g. `000000000000000a.wal`.
 pub fn segment_file_name(segment_id: SegmentId) -> String {
     format!("{segment_id:016x}.wal")

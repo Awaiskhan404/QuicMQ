@@ -48,4 +48,23 @@ pub enum WalError {
     /// A WAL entry's topic bytes were not valid UTF-8.
     #[error("wal entry topic is not valid UTF-8")]
     TopicNotUtf8,
+
+    /// A segment file began with a WAL format version byte this build cannot
+    /// read. The only previously shipped version is `0x01` (Phase 2–4), which
+    /// lacked the per-entry content type and priority fields added in Phase 5.
+    #[error("unsupported wal format version {found:#04x}, expected {expected:#04x}")]
+    UnsupportedVersion {
+        /// The version byte read from the start of the segment file.
+        found: u8,
+        /// The version byte this build writes and understands.
+        expected: u8,
+    },
+
+    /// A WAL entry carried a content-type byte with no known meaning.
+    #[error("wal entry has unknown content type: {0}")]
+    ContentType(#[from] quicmq_core::ContentTypeError),
+
+    /// A WAL entry carried a priority byte with no known meaning.
+    #[error("wal entry has unknown priority: {0}")]
+    Priority(#[from] quicmq_core::PriorityError),
 }
