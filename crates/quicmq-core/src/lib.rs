@@ -6,12 +6,16 @@
 //! domain types, and the [`Message`] delivered to subscribers.
 
 pub mod codec;
+pub mod content_type;
 pub mod error;
 pub mod frame;
 pub mod message;
+pub mod priority;
 pub mod topic;
 
+pub use content_type::{ContentType, ContentTypeError};
 pub use error::{ErrorCode, ProtocolError, TopicError};
 pub use frame::Frame;
 pub use message::{Message, MessageId, MessageIdGenerator};
+pub use priority::{Priority, PriorityError};
 pub use topic::TopicName;
