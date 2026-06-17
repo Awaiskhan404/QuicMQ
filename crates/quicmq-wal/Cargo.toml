@@ -11,6 +11,7 @@ path = "src/lib.rs"
 [dependencies]
 quicmq-core = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 bytes = { workspace = true }
 crc32fast = { workspace = true }
 futures = { workspace = true }

@@ -67,4 +67,16 @@ pub enum WalError {
     /// A WAL entry carried a priority byte with no known meaning.
     #[error("wal entry has unknown priority: {0}")]
     Priority(#[from] quicmq_core::PriorityError),
+
+    /// A batched append was waiting on a flush, but the writer was dropped
+    /// before the batch could be persisted, closing the completion channel.
+    #[error("wal flush channel closed before batch was persisted")]
+    FlushChannelClosed,
+
+    /// A batched flush failed. The wrapped string is the underlying error's
+    /// message: a flush serves many waiting appends at once and the source
+    /// [`std::io::Error`] is not `Clone`, so its `Display` form is captured once
+    /// and shared with every waiter.
+    #[error("wal batch flush failed: {0}")]
+    FlushFailed(String),
 }
