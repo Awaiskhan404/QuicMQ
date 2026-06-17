@@ -30,6 +30,16 @@ struct Harness {
 /// process operation, so all tests must run against one broker instance.
 static HARNESS: OnceCell<Harness> = OnceCell::const_new();
 
+/// Serializes the tests against the shared broker.
+///
+/// They observe process-global metrics — most pointedly the single
+/// `active_connections` gauge, which every test's connection moves up and down.
+/// Run concurrently, one test's connect/disconnect perturbs another's gauge
+/// delta, so a "measure, act, measure" window must hold this lock for its whole
+/// duration. `cargo test`'s own per-test threads still parallelize across the
+/// *other* test binaries; only this file's tests are serialized.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Returns the shared metrics-enabled broker, starting it on first use.
 ///
 /// The broker runs on its own multi-thread runtime in a **dedicated OS thread**
@@ -189,6 +199,7 @@ async fn scrape_until(h: &Harness, pred: impl Fn(&str) -> bool) -> String {
 
 #[tokio::test]
 async fn metrics_endpoint_returns_200_when_configured() {
+    let _serial = SERIAL.lock().await;
     let h = harness().await;
     let (status, body) = scrape(h).await;
     assert_eq!(status, 200);
@@ -201,6 +212,7 @@ async fn metrics_endpoint_returns_200_when_configured() {
 
 #[tokio::test]
 async fn metrics_endpoint_returns_404_for_unknown_path() {
+    let _serial = SERIAL.lock().await;
     let h = harness().await;
     let status = scrape_path(h, "/does-not-exist").await;
     assert_eq!(status, 404);
@@ -208,6 +220,7 @@ async fn metrics_endpoint_returns_404_for_unknown_path() {
 
 #[tokio::test]
 async fn published_counter_increments_on_publish() {
+    let _serial = SERIAL.lock().await;
     let h = harness().await;
     let client = connect(h).await;
     let t = topic("metrics_published");
@@ -237,6 +250,7 @@ async fn published_counter_increments_on_publish() {
 
 #[tokio::test]
 async fn delivered_counter_increments_on_deliver() {
+    let _serial = SERIAL.lock().await;
     let h = harness().await;
     let client = connect(h).await;
     let t = topic("metrics_delivered");
@@ -271,6 +285,7 @@ async fn delivered_counter_increments_on_deliver() {
 
 #[tokio::test]
 async fn active_connections_gauge_increments_on_connect() {
+    let _serial = SERIAL.lock().await;
     let h = harness().await;
 
     let before = {
@@ -299,6 +314,7 @@ async fn active_connections_gauge_increments_on_connect() {
 
 #[tokio::test]
 async fn active_connections_gauge_decrements_on_disconnect() {
+    let _serial = SERIAL.lock().await;
     let h = harness().await;
 
     let client = connect(h).await;
