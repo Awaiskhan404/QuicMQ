@@ -1,6 +1,6 @@
 [package]
 name = "quicmq-cli"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Command-line pub/sub tool for quicmq"
 

@@ -1270,7 +1270,7 @@ dependencies = [
 
 [[package]]
 name = "quicmq-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "criterion",
@@ -1286,7 +1286,7 @@ dependencies = [
 
 [[package]]
 name = "quicmq-broker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1317,7 +1317,7 @@ dependencies = [
 
 [[package]]
 name = "quicmq-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1334,7 +1334,7 @@ dependencies = [
 
 [[package]]
 name = "quicmq-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "quicmq-core",
@@ -1350,7 +1350,7 @@ dependencies = [
 
 [[package]]
 name = "quicmq-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "thiserror 2.0.18",
@@ -1359,7 +1359,7 @@ dependencies = [
 
 [[package]]
 name = "quicmq-wal"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "crc32fast",
