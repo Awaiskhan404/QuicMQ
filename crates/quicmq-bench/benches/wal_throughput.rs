@@ -9,9 +9,12 @@
 use bytes::Bytes;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use futures::StreamExt;
-use quicmq_core::{Message, MessageId, TopicName};
-use quicmq_wal::{WalConfig, WalReader, WalWriter};
+use std::sync::Arc;
+
+use quicmq_core::{ContentType, Message, MessageId, Priority, TopicName};
+use quicmq_wal::{BatchConfig, WalConfig, WalReader, WalWriter};
 use tokio::runtime::Runtime;
+use tokio_util::sync::CancellationToken;
 
 /// Number of messages each throughput benchmark moves.
 const MESSAGE_COUNT: u64 = 1000;
@@ -21,6 +24,8 @@ fn message(id: u64, size: usize) -> Message {
     Message::new(
         MessageId(id),
         TopicName::new("bench.wal").expect("valid topic"),
+        ContentType::Raw,
+        Priority::Normal,
         Bytes::from(vec![0x5Au8; size]),
         id, // id doubles as a deterministic timestamp
     )
@@ -29,7 +34,7 @@ fn message(id: u64, size: usize) -> Message {
 /// Appends `MESSAGE_COUNT` messages of `size` bytes to a fresh WAL and flushes.
 async fn append_run(size: usize) {
     let dir = tempfile::tempdir().expect("temp wal dir");
-    let mut writer = WalWriter::open(WalConfig::new(dir.path()))
+    let writer = WalWriter::open(WalConfig::new(dir.path()))
         .await
         .expect("writer opens");
     for id in 0..MESSAGE_COUNT {
@@ -38,10 +43,39 @@ async fn append_run(size: usize) {
     writer.flush().await.expect("flush");
 }
 
+/// Appends `MESSAGE_COUNT` messages of `size` bytes through a *batched* writer,
+/// issuing the appends concurrently so they coalesce into shared fsyncs — the
+/// real-world batched path. Mirrors [`append_run`] for a like-for-like compare.
+async fn append_run_batched(size: usize) {
+    let dir = tempfile::tempdir().expect("temp wal dir");
+    let cancel = CancellationToken::new();
+    let writer = Arc::new(
+        WalWriter::open_batched(
+            WalConfig::new(dir.path()),
+            BatchConfig::default(),
+            cancel.clone(),
+        )
+        .await
+        .expect("writer opens"),
+    );
+    let mut handles = Vec::with_capacity(MESSAGE_COUNT as usize);
+    for id in 0..MESSAGE_COUNT {
+        let w = Arc::clone(&writer);
+        handles.push(tokio::spawn(async move {
+            w.append(&message(id, size)).await.expect("append");
+        }));
+    }
+    for h in handles {
+        h.await.expect("join");
+    }
+    writer.flush().await.expect("flush");
+    cancel.cancel();
+}
+
 /// Writes `MESSAGE_COUNT` small messages into `dir` so a read benchmark has a
 /// populated log to stream back.
 async fn populate(dir: &std::path::Path, size: usize) {
-    let mut writer = WalWriter::open(WalConfig::new(dir))
+    let writer = WalWriter::open(WalConfig::new(dir))
         .await
         .expect("writer opens");
     for id in 0..MESSAGE_COUNT {
@@ -72,9 +106,18 @@ fn bench_wal(c: &mut Criterion) {
 
     for (name, size) in [("small_messages", 64usize), ("medium_messages", 4 * 1024)] {
         group.throughput(Throughput::Elements(MESSAGE_COUNT));
+        // Unbatched: one fsync per append.
         group.bench_with_input(BenchmarkId::new("wal_append", name), &size, |b, &size| {
             b.to_async(&rt).iter(|| append_run(size));
         });
+        // Batched: many concurrent appends share each fsync.
+        group.bench_with_input(
+            BenchmarkId::new("wal_append_batched", name),
+            &size,
+            |b, &size| {
+                b.to_async(&rt).iter(|| append_run_batched(size));
+            },
+        );
     }
 
     // Read benchmark: populate once, then time streaming the whole log back.
