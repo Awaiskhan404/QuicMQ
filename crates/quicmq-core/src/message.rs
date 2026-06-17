@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 
+use crate::content_type::ContentType;
+use crate::priority::Priority;
 use crate::topic::TopicName;
 
 /// A monotonically increasing identifier assigned to each published message.
@@ -69,6 +71,10 @@ pub struct Message {
     pub id: MessageId,
     /// The topic the message was published to.
     pub topic: TopicName,
+    /// The publisher-declared content type of the payload.
+    pub content_type: ContentType,
+    /// The delivery priority of this message.
+    pub priority: Priority,
     /// The message payload.
     pub payload: Bytes,
     /// The broker's wall-clock receipt time, in Unix milliseconds.
@@ -77,10 +83,19 @@ pub struct Message {
 
 impl Message {
     /// Constructs a message from its parts.
-    pub fn new(id: MessageId, topic: TopicName, payload: Bytes, timestamp: u64) -> Self {
+    pub fn new(
+        id: MessageId,
+        topic: TopicName,
+        content_type: ContentType,
+        priority: Priority,
+        payload: Bytes,
+        timestamp: u64,
+    ) -> Self {
         Self {
             id,
             topic,
+            content_type,
+            priority,
             payload,
             timestamp,
         }
