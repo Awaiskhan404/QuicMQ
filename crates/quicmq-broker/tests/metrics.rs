@@ -12,7 +12,6 @@
 //! snapshot afterwards.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -25,50 +24,78 @@ use tokio::sync::OnceCell;
 struct Harness {
     broker_addr: SocketAddr,
     metrics_url: String,
-    // Kept alive for the whole test process so the WAL dir and broker task live.
-    _wal_dir: Arc<tempfile::TempDir>,
 }
 
 /// The single shared broker. Installing the metrics recorder is a once-per-
 /// process operation, so all tests must run against one broker instance.
 static HARNESS: OnceCell<Harness> = OnceCell::const_new();
 
+/// Serializes the tests against the shared broker.
+///
+/// They observe process-global metrics — most pointedly the single
+/// `active_connections` gauge, which every test's connection moves up and down.
+/// Run concurrently, one test's connect/disconnect perturbs another's gauge
+/// delta, so a "measure, act, measure" window must hold this lock for its whole
+/// duration. `cargo test`'s own per-test threads still parallelize across the
+/// *other* test binaries; only this file's tests are serialized.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Returns the shared metrics-enabled broker, starting it on first use.
+///
+/// The broker runs on its own multi-thread runtime in a **dedicated OS thread**
+/// rather than on the calling test's `#[tokio::test]` runtime. Each test has its
+/// own runtime that is torn down when the test ends; hosting the shared broker
+/// on a test-owned runtime would kill the broker (and its QUIC acceptor) the
+/// moment the first test finished, leaving every later test unable to connect.
+/// A dedicated thread keeps the broker — and its once-per-process metrics
+/// recorder — alive for the whole test binary.
 ///
 /// The metrics endpoint is given a concrete loopback port chosen up front (the
 /// broker's QUIC endpoint keeps its ephemeral `:0` port, read back after bind),
-/// so the test knows the scrape URL without needing to read the HTTP port back
-/// through an API. After spawning the broker we wait — without sleeping — for
-/// the endpoint to answer its first request, so a scrape never races startup.
+/// so the test knows the scrape URL without reading the HTTP port back through an
+/// API. We then wait — without sleeping — for the endpoint to answer its first
+/// request, so a scrape never races startup.
 async fn harness() -> &'static Harness {
     HARNESS
         .get_or_init(|| async {
-            let wal_dir = Arc::new(tempfile::tempdir().expect("temp wal dir"));
-            let listen: SocketAddr = "127.0.0.1:0".parse().expect("addr");
-            let metrics_port = pick_port();
-            let metrics_listen: SocketAddr =
-                format!("127.0.0.1:{metrics_port}").parse().expect("addr");
+            let (tx, rx) = tokio::sync::oneshot::channel::<(SocketAddr, String)>();
 
-            let mut config = BrokerConfig::new(listen);
-            config.wal_dir = wal_dir.path().to_path_buf();
-            config.metrics_addr = Some(metrics_listen);
+            // The broker's own thread owns its runtime, WAL temp dir, and task
+            // for the lifetime of the test binary.
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .expect("broker runtime builds");
+                runtime.block_on(async move {
+                    let wal_dir = tempfile::tempdir().expect("temp wal dir");
+                    let listen: SocketAddr = "127.0.0.1:0".parse().expect("addr");
+                    let metrics_port = pick_port();
+                    let metrics_listen: SocketAddr =
+                        format!("127.0.0.1:{metrics_port}").parse().expect("addr");
 
-            let broker = Broker::bind(config).await.expect("broker binds");
-            let broker_addr = broker.local_addr().expect("local addr");
+                    let mut config = BrokerConfig::new(listen);
+                    config.wal_dir = wal_dir.path().to_path_buf();
+                    config.metrics_addr = Some(metrics_listen);
 
-            let handle = tokio::spawn(async move {
-                broker.run().await.expect("broker runs");
+                    let broker = Broker::bind(config).await.expect("broker binds");
+                    let broker_addr = broker.local_addr().expect("local addr");
+                    let metrics_url = format!("http://127.0.0.1:{metrics_port}/metrics");
+
+                    tx.send((broker_addr, metrics_url))
+                        .expect("send harness addr");
+                    // Run forever; the thread (and its temp WAL dir) lives until
+                    // the process exits.
+                    broker.run().await.expect("broker runs");
+                });
             });
-            // The broker outlives every test; detach its task.
-            std::mem::forget(handle);
 
-            let metrics_url = format!("http://127.0.0.1:{metrics_port}/metrics");
+            let (broker_addr, metrics_url) = rx.await.expect("broker reports its address");
             wait_for_endpoint(&metrics_url).await;
 
             Harness {
                 broker_addr,
                 metrics_url,
-                _wal_dir: wal_dir,
             }
         })
         .await
@@ -172,6 +199,7 @@ async fn scrape_until(h: &Harness, pred: impl Fn(&str) -> bool) -> String {
 
 #[tokio::test]
 async fn metrics_endpoint_returns_200_when_configured() {
+    let _serial = SERIAL.lock().await;
     let h = harness().await;
     let (status, body) = scrape(h).await;
     assert_eq!(status, 200);
@@ -184,6 +212,7 @@ async fn metrics_endpoint_returns_200_when_configured() {
 
 #[tokio::test]
 async fn metrics_endpoint_returns_404_for_unknown_path() {
+    let _serial = SERIAL.lock().await;
     let h = harness().await;
     let status = scrape_path(h, "/does-not-exist").await;
     assert_eq!(status, 404);
@@ -191,6 +220,7 @@ async fn metrics_endpoint_returns_404_for_unknown_path() {
 
 #[tokio::test]
 async fn published_counter_increments_on_publish() {
+    let _serial = SERIAL.lock().await;
     let h = harness().await;
     let client = connect(h).await;
     let t = topic("metrics_published");
@@ -220,6 +250,7 @@ async fn published_counter_increments_on_publish() {
 
 #[tokio::test]
 async fn delivered_counter_increments_on_deliver() {
+    let _serial = SERIAL.lock().await;
     let h = harness().await;
     let client = connect(h).await;
     let t = topic("metrics_delivered");
@@ -254,6 +285,7 @@ async fn delivered_counter_increments_on_deliver() {
 
 #[tokio::test]
 async fn active_connections_gauge_increments_on_connect() {
+    let _serial = SERIAL.lock().await;
     let h = harness().await;
 
     let before = {
@@ -282,6 +314,7 @@ async fn active_connections_gauge_increments_on_connect() {
 
 #[tokio::test]
 async fn active_connections_gauge_decrements_on_disconnect() {
+    let _serial = SERIAL.lock().await;
     let h = harness().await;
 
     let client = connect(h).await;

@@ -14,12 +14,14 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::content_type::ContentType;
 use crate::error::{ErrorCode, ProtocolError};
 use crate::frame::{
     Frame, TYPE_ACK, TYPE_DELIVER, TYPE_ERROR, TYPE_PING, TYPE_PONG, TYPE_PUBLISH, TYPE_REPLAY,
     TYPE_SUBSCRIBE,
 };
 use crate::message::MessageId;
+use crate::priority::Priority;
 use crate::topic::TopicName;
 
 /// The largest frame payload the decoder will buffer, in bytes.
@@ -43,18 +45,26 @@ pub fn encode_frame(frame: &Frame) -> Bytes {
         }
         Frame::Publish {
             topic,
+            content_type,
+            priority,
             payload: body,
         } => {
             put_topic(&mut payload, topic);
+            payload.put_u8(content_type.as_u8());
+            payload.put_u8(priority.as_u8());
             payload.put_slice(body);
         }
         Frame::Deliver {
-            id,
+            msg_id,
             topic,
+            content_type,
+            priority,
             payload: body,
         } => {
-            payload.put_u64(id.as_u64());
+            payload.put_u64(msg_id.as_u64());
             put_topic(&mut payload, topic);
+            payload.put_u8(content_type.as_u8());
+            payload.put_u8(priority.as_u8());
             payload.put_slice(body);
         }
         Frame::Error { code, message } => {
@@ -142,15 +152,28 @@ pub fn decode_frame(type_byte: u8, mut payload: Bytes) -> Result<Frame, Protocol
         }
         TYPE_PUBLISH => {
             let topic = get_topic(&mut payload)?;
-            Ok(Frame::Publish { topic, payload })
+            let (content_type, priority) = get_content_type_and_priority(&mut payload)?;
+            Ok(Frame::Publish {
+                topic,
+                content_type,
+                priority,
+                payload,
+            })
         }
         TYPE_DELIVER => {
             if payload.remaining() < 8 {
                 return Err(ProtocolError::Malformed("DELIVER missing message id"));
             }
-            let id = MessageId(payload.get_u64());
+            let msg_id = MessageId(payload.get_u64());
             let topic = get_topic(&mut payload)?;
-            Ok(Frame::Deliver { id, topic, payload })
+            let (content_type, priority) = get_content_type_and_priority(&mut payload)?;
+            Ok(Frame::Deliver {
+                msg_id,
+                topic,
+                content_type,
+                priority,
+                payload,
+            })
         }
         TYPE_ERROR => {
             if payload.remaining() < 4 {
@@ -205,6 +228,26 @@ fn put_topic(buf: &mut BytesMut, topic: &TopicName) {
     // A `TopicName` is at most 255 bytes, so this cast never truncates.
     buf.put_u16(bytes.len() as u16);
     buf.put_slice(bytes);
+}
+
+/// Reads the one-byte content type and one-byte priority that precede a
+/// payload in `PUBLISH` and `DELIVER` frames (protocol version 2).
+///
+/// An unrecognised content type or priority byte is reported as a malformed
+/// frame, since the decoder cannot meaningfully forward a value it cannot name.
+fn get_content_type_and_priority(
+    payload: &mut Bytes,
+) -> Result<(ContentType, Priority), ProtocolError> {
+    if payload.remaining() < 2 {
+        return Err(ProtocolError::Malformed(
+            "frame missing content type / priority bytes",
+        ));
+    }
+    let content_type = ContentType::try_from(payload.get_u8())
+        .map_err(|_| ProtocolError::Malformed("frame has unknown content type"))?;
+    let priority = Priority::try_from(payload.get_u8())
+        .map_err(|_| ProtocolError::Malformed("frame has unknown priority"))?;
+    Ok((content_type, priority))
 }
 
 /// Reads a `u16`-prefixed topic name from `payload`, validating it.
@@ -262,6 +305,8 @@ mod tests {
     async fn frame_encode_decode_roundtrip_publish() {
         let frame = Frame::Publish {
             topic: topic("orders.eu"),
+            content_type: ContentType::Raw,
+            priority: Priority::Normal,
             payload: Bytes::from_static(b"hello world"),
         };
         assert_eq!(roundtrip(frame.clone()).await, frame);
@@ -270,11 +315,113 @@ mod tests {
     #[tokio::test]
     async fn frame_encode_decode_roundtrip_deliver() {
         let frame = Frame::Deliver {
-            id: MessageId(42),
+            msg_id: MessageId(42),
             topic: topic("events"),
+            content_type: ContentType::Raw,
+            priority: Priority::Normal,
             payload: Bytes::from_static(b"payload"),
         };
         assert_eq!(roundtrip(frame.clone()).await, frame);
+    }
+
+    #[tokio::test]
+    async fn frame_publish_carries_content_type_json() {
+        let frame = Frame::Publish {
+            topic: topic("orders"),
+            content_type: ContentType::Json,
+            priority: Priority::Normal,
+            payload: Bytes::from_static(br#"{"ok":true}"#),
+        };
+        match roundtrip(frame).await {
+            Frame::Publish { content_type, .. } => assert_eq!(content_type, ContentType::Json),
+            other => panic!("expected Publish, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_publish_carries_content_type_can_frame() {
+        let frame = Frame::Publish {
+            topic: topic("vehicle.brake"),
+            content_type: ContentType::CanFrame,
+            priority: Priority::Critical,
+            payload: Bytes::from_static(&[0xDE, 0xAD]),
+        };
+        match roundtrip(frame).await {
+            Frame::Publish { content_type, .. } => assert_eq!(content_type, ContentType::CanFrame),
+            other => panic!("expected Publish, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_publish_carries_priority_critical() {
+        let frame = Frame::Publish {
+            topic: topic("vehicle.brake"),
+            content_type: ContentType::Raw,
+            priority: Priority::Critical,
+            payload: Bytes::from_static(b"stop"),
+        };
+        match roundtrip(frame).await {
+            Frame::Publish { priority, .. } => assert_eq!(priority, Priority::Critical),
+            other => panic!("expected Publish, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_publish_carries_priority_low() {
+        let frame = Frame::Publish {
+            topic: topic("logs"),
+            content_type: ContentType::Text,
+            priority: Priority::Low,
+            payload: Bytes::from_static(b"log line"),
+        };
+        match roundtrip(frame).await {
+            Frame::Publish { priority, .. } => assert_eq!(priority, Priority::Low),
+            other => panic!("expected Publish, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_deliver_carries_content_type_and_priority() {
+        let frame = Frame::Deliver {
+            msg_id: MessageId(7),
+            topic: topic("sensors.temp"),
+            content_type: ContentType::Cbor,
+            priority: Priority::High,
+            payload: Bytes::from_static(b"\x01\x02"),
+        };
+        match roundtrip(frame).await {
+            Frame::Deliver {
+                content_type,
+                priority,
+                ..
+            } => {
+                assert_eq!(content_type, ContentType::Cbor);
+                assert_eq!(priority, Priority::High);
+            }
+            other => panic!("expected Deliver, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_decoder_rejects_unknown_content_type() {
+        // PUBLISH "ab" with content_type 0x08 (a gap), priority 0x02.
+        let mut body = BytesMut::new();
+        put_topic(&mut body, &topic("ab"));
+        body.put_u8(0x08);
+        body.put_u8(0x02);
+        let err = decode_frame(TYPE_PUBLISH, body.freeze()).expect_err("must error");
+        assert!(matches!(err, ProtocolError::Malformed(_)));
+    }
+
+    #[tokio::test]
+    async fn frame_decoder_rejects_unknown_priority() {
+        // PUBLISH "ab" with content_type 0x00, priority 0x09 (unknown).
+        let mut body = BytesMut::new();
+        put_topic(&mut body, &topic("ab"));
+        body.put_u8(0x00);
+        body.put_u8(0x09);
+        let err = decode_frame(TYPE_PUBLISH, body.freeze()).expect_err("must error");
+        assert!(matches!(err, ProtocolError::Malformed(_)));
     }
 
     #[tokio::test]
@@ -338,6 +485,8 @@ mod tests {
         let body = Bytes::from(vec![7u8; 1024 * 1024]);
         let frame = Frame::Publish {
             topic: topic("big"),
+            content_type: ContentType::Raw,
+            priority: Priority::Normal,
             payload: body.clone(),
         };
         let decoded = roundtrip(frame).await;

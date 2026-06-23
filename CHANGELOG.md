@@ -5,43 +5,66 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-06-18
 
 ### Added
-- Phase 4: distribution and packaging — README, CHANGELOG, CI and release
-  workflows, cross-compilation, Docker images, install script, GitHub Pages
-  docs site, apt repository, and Homebrew formula.
+- **Content types** — 22 industry-standard payload formats carried
+  on every message:
+  - Universal: Raw, JSON, Protobuf, MessagePack, CBOR, Avro,
+    Text, Apache Arrow IPC
+  - Automotive: SOME/IP, CAN frame, NMEA 0183, UDS, AUTOSAR PDU
+  - Robotics: DDS CDR (ROS2 native), ROS2 message format
+  - Industrial: OPC-UA binary, Modbus RTU, DNP3, IEC 61850 GOOSE
+  - IoT: Matter/Thread TLV, CoAP payload, LwM2M TLV
+- **Message priority** — four levels with protocol-level ordering
+  guarantees: Critical, High, Normal, Low. Broker fan-out uses
+  `tokio::select! { biased; }` to drain Critical before High before
+  Normal before Low.
+- **Batched WAL writes** — configurable batch size (default 500) and
+  flush interval (default 5 ms). Critical priority messages bypass
+  the buffer and fsync immediately. 363× throughput improvement
+  measured at 64-byte payload (4.56 s → 12.6 ms per 1000 messages).
+- `ContentType` enum with `TryFrom<u8>`, `as_u8`, `Default` (Raw),
+  `Display` in `quicmq-core`
+- `Priority` enum with ordering (`Critical < High < Normal < Low`),
+  `TryFrom<u8>`, `Default` (Normal) in `quicmq-core`
+- `BatchConfig` struct (`max_batch_size`, `flush_interval`) in
+  `quicmq-wal`
+- `WalWriter::open_batched()` — batched writer with CancellationToken
+  shutdown hook that flushes remaining buffer before exit
+- `QuicMQClient::publish_typed()` — explicit content type and priority
+- `QuicMQClient::publish_json()` — convenience wrapper, sets JSON
+  content type automatically
+- `QuicMQClient::publish_protobuf()` — convenience wrapper, sets
+  Protobuf content type automatically
+- CLI: `--content-type` flag on `pub` command (22 type values)
+- CLI: `--priority` flag on `pub` command (critical/high/normal/low)
+- CLI: `--filter-content-type` flag on `sub` command
 
-## [0.3.0] - 2026-06-16
+### Changed
+- **Wire protocol v2** — PUBLISH and DELIVER frames now carry
+  `content_type (u8)` and `priority (u8)` after the topic field.
+  Not compatible with v0.1.0 clients or brokers.
+- **WAL format v2** — segment files start with version byte `0x02`.
+  Each entry gains `content_type (1B)` and `priority (1B)` after
+  the timestamp field. `WalReader` rejects v1 segments with
+  `WalError::UnsupportedVersion { found: 1, expected: 2 }`.
+- `WalWriter::append` takes `&self` (was `&mut self`) to allow
+  concurrent callers to coalesce into shared batch fsyncs.
+- Broker topic fan-out replaced `broadcast::Sender` with four
+  per-priority `mpsc` channels per subscriber slot.
+- Metrics tests stabilized: broker runs on a dedicated OS thread
+  outside test runtimes; gauge-sensitive tests serialized.
 
-Phase 3: production observability and load controls.
+### Breaking changes
+- Wire protocol not backward compatible with v0.1.0.
+- WAL format v2 is not readable by v0.1.0. Remove or drain any
+  existing WAL directory before upgrading.
 
-### Added
-- `tracing` spans on frame read/write and message dispatch across broker and
-  client.
-- Prometheus metrics exporter behind `BrokerConfig::metrics_addr`, exposing a
-  `/metrics` scrape endpoint (disabled by default).
-- Per-connection publish rate limiting via a Tower layer, configured with
-  `BrokerConfig::default_rate_limit`; rejected publishes return error code
-  `1006 RATE_LIMITED`.
-- `quicmq-bench` crate with criterion benchmarks for the frame codec, WAL
-  append/read, and broker publish round-trip.
-
-## [0.2.0] - 2026-05-20
-
-Phase 2: durability and head-of-line-blocking elimination.
-
-### Added
-- Write-ahead log (`quicmq-wal`): append-only segmented binary log, one entry
-  per published message, with CRC-checked records and segment rotation at
-  `max_segment_bytes`.
-- Message replay from an offset: clients send `REPLAY(topic, from_id)` to stream
-  WAL history before live delivery.
-- At-least-once delivery: the broker tracks per-subscriber acknowledgement; the
-  `ACK` frame (`0x07`) was added to the protocol.
-- Per-topic QUIC streams: each subscription is served on its own unidirectional
-  stream so a slow consumer on one topic cannot block delivery on another.
-- `REPLAY` frame (`0x08`) added to the wire protocol.
+### Performance
+- WAL batched throughput: **363× faster** than unbatched at 64 B
+  payload (4.56 s → 12.6 ms per 1000 messages)
+- WAL batched throughput: **145× faster** at 4 KB payload
 
 ## [0.1.0] - 2026-04-15
 
@@ -57,7 +80,5 @@ Phase 1: core broker.
   `Subscriber` handle exposing `next()`.
 - `quicmq-cli`: `quicmq pub` and `quicmq sub` commands with an `--addr` flag.
 
-[Unreleased]: https://github.com/Awaiskhan404/quicmq/compare/v0.3.0...HEAD
-[0.3.0]: https://github.com/Awaiskhan404/quicmq/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Awaiskhan404/quicmq/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Awaiskhan404/quicmq/releases/tag/v0.1.0

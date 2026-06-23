@@ -1,9 +1,26 @@
 //! The [`Frame`] enum: the in-memory representation of every wire frame.
+//!
+//! # Protocol version 2 (Phase 5)
+//!
+//! Phase 5 is a breaking wire-protocol change. Every frame that carries a
+//! payload — `PUBLISH` and `DELIVER` — now embeds a one-byte content type and
+//! a one-byte priority immediately before the payload bytes:
+//!
+//! ```text
+//! PUBLISH  [u16 topic_len][topic][u8 content_type][u8 priority][payload]
+//! DELIVER  [u64 msg_id][u16 topic_len][topic][u8 content_type][u8 priority][payload]
+//! ```
+//!
+//! All other frames (`SUBSCRIBE`, `ERROR`, `PING`, `PONG`, `ACK`, `REPLAY`) are
+//! unchanged from protocol version 1. There is no explicit version byte on the
+//! wire yet — an explicit version negotiation is Phase 6 scope.
 
 use bytes::Bytes;
 
+use crate::content_type::ContentType;
 use crate::error::ErrorCode;
 use crate::message::MessageId;
+use crate::priority::Priority;
 use crate::topic::TopicName;
 
 /// Frame type byte for `SUBSCRIBE`.
@@ -39,15 +56,23 @@ pub enum Frame {
     Publish {
         /// The destination topic.
         topic: TopicName,
+        /// The publisher-declared content type of the payload.
+        content_type: ContentType,
+        /// The delivery priority of this message.
+        priority: Priority,
         /// The message payload.
         payload: Bytes,
     },
     /// A message delivered from the broker to a subscriber.
     Deliver {
         /// The broker-assigned message id.
-        id: MessageId,
+        msg_id: MessageId,
         /// The topic the message was published to.
         topic: TopicName,
+        /// The publisher-declared content type of the payload.
+        content_type: ContentType,
+        /// The delivery priority of this message.
+        priority: Priority,
         /// The message payload.
         payload: Bytes,
     },

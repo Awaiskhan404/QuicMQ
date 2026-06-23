@@ -1,6 +1,6 @@
 [package]
 name = "quicmq-client"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Async Rust client library for quicmq"
 
@@ -13,6 +13,8 @@ rustls-native-certs = "0.8"
 bytes = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

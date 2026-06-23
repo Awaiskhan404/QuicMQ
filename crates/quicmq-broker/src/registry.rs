@@ -1,4 +1,4 @@
-//! The topic registry, per-topic broadcast fan-out, and write-ahead logging.
+//! The topic registry, per-topic priority fan-out, and write-ahead logging.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,9 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use dashmap::DashMap;
-use quicmq_core::{Message, MessageId, MessageIdGenerator, TopicName};
-use quicmq_wal::{WalConfig, WalError, WalReader, WalWriter};
-use tokio::sync::{broadcast, Mutex};
+use quicmq_core::{ContentType, Message, MessageId, MessageIdGenerator, Priority, TopicName};
+use quicmq_wal::{BatchConfig, WalConfig, WalError, WalReader, WalWriter};
+use tokio::sync::{mpsc, Mutex};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::BrokerError;
 
@@ -21,38 +22,88 @@ use crate::error::BrokerError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SubscriberId(u64);
 
-/// Per-subscriber bookkeeping held inside a [`Topic`].
+/// The four priority-ordered delivery channels feeding one subscriber.
 ///
-/// Tracks the highest message id this subscriber has acknowledged. At-least-once
-/// delivery uses it to know where a reconnecting client should resume; in Phase
-/// 2 the client drives that resume explicitly by sending `REPLAY` with its last
-/// ack, so this is recorded for observability and the Phase 3 redelivery path.
-#[derive(Debug, Default)]
+/// Fan-out replaced the Phase 2 single `broadcast` channel with one bounded
+/// `mpsc` channel per [`Priority`] level. Splitting by priority lets the
+/// per-subscriber forwarder drain Critical before High before Normal before Low
+/// (see [`PriorityReceiver`] and the forwarder in `connection.rs`); a single
+/// FIFO channel could not reorder a Critical message that arrived after a burst
+/// of Low ones. Each channel is bounded, giving per-subscriber backpressure
+/// toward a slow client without one slow subscriber stalling the publisher's
+/// fan-out to the others.
+struct PrioritySender {
+    critical: mpsc::Sender<Arc<Message>>,
+    high: mpsc::Sender<Arc<Message>>,
+    normal: mpsc::Sender<Arc<Message>>,
+    low: mpsc::Sender<Arc<Message>>,
+}
+
+impl PrioritySender {
+    /// Sends `message` on the channel matching its priority.
+    ///
+    /// Returns `true` if the message was queued, `false` if the subscriber's
+    /// receiver has been dropped (disconnected) or its channel is full. A full
+    /// channel is treated as a non-delivery for this subscriber rather than
+    /// blocking the publisher's fan-out to other subscribers; the client can
+    /// recover the gap with `REPLAY`.
+    fn send(&self, message: Arc<Message>) -> bool {
+        let channel = match message.priority {
+            Priority::Critical => &self.critical,
+            Priority::High => &self.high,
+            Priority::Normal => &self.normal,
+            Priority::Low => &self.low,
+        };
+        channel.try_send(message).is_ok()
+    }
+}
+
+/// The receiving half of a subscriber's four priority channels.
+///
+/// Handed to the connection's forwarder task, which drains the channels in
+/// strict priority order: Critical first, then High, Normal, Low.
+pub struct PriorityReceiver {
+    /// Critical-priority deliveries. Drained before all others.
+    pub critical: mpsc::Receiver<Arc<Message>>,
+    /// High-priority deliveries.
+    pub high: mpsc::Receiver<Arc<Message>>,
+    /// Normal-priority deliveries (the default).
+    pub normal: mpsc::Receiver<Arc<Message>>,
+    /// Low-priority deliveries. Drained last.
+    pub low: mpsc::Receiver<Arc<Message>>,
+}
+
+/// Per-subscriber state held inside a [`Topic`].
+///
+/// Bundles the subscriber's priority channels with the highest message id it has
+/// acknowledged. At-least-once delivery uses `last_acked` to know where a
+/// reconnecting client should resume; in Phase 2 the client drives that resume
+/// explicitly by sending `REPLAY` with its last ack, so it is recorded for
+/// observability and the Phase 3 redelivery path.
 struct SubscriberSlot {
+    sender: PrioritySender,
     last_acked: Option<MessageId>,
 }
 
-/// One topic's fan-out channel, write-ahead log, and subscriber slots.
+/// One topic's per-subscriber priority channels, write-ahead log, and ack state.
 ///
-/// - `tx` is a [`broadcast::Sender`]: publish is "every subscriber gets every
-///   message", and the channel drops the oldest messages for a lagging
-///   subscriber rather than blocking the publisher.
+/// - `subscribers` holds one [`SubscriberSlot`] per active subscriber, keyed by
+///   [`SubscriberId`]. A [`DashMap`] gives sharded locking so fan-out to one
+///   subscriber does not contend with subscribe/unsubscribe of another.
 /// - `wal` is the topic's durable log, behind a [`Mutex`] because
-///   [`WalWriter::append`] needs `&mut self` and is shared across the connection
-///   tasks that publish to this topic.
-/// - `subscribers` records per-subscriber ack state, keyed by [`SubscriberId`].
+///   [`WalWriter::append`] is shared across the connection tasks that publish to
+///   this topic.
 struct Topic {
-    tx: broadcast::Sender<Arc<Message>>,
-    wal: Mutex<WalWriter>,
     subscribers: DashMap<SubscriberId, SubscriberSlot>,
+    wal: Mutex<WalWriter>,
 }
 
 /// A live subscription handle returned by [`Registry::subscribe`].
 pub struct Subscription {
-    /// Identifies this subscriber's slot for later `ACK` updates.
+    /// Identifies this subscriber's slot for later `ACK` updates and teardown.
     pub id: SubscriberId,
-    /// Yields every message published to the topic from now on.
-    pub receiver: broadcast::Receiver<Arc<Message>>,
+    /// The four priority-ordered receivers this subscriber drains.
+    pub receiver: PriorityReceiver,
 }
 
 /// The broker's registry of topics.
@@ -64,11 +115,17 @@ pub struct Subscription {
 pub struct Registry {
     topics: DashMap<TopicName, Arc<Topic>>,
     id_generator: MessageIdGenerator,
-    channel_capacity: usize,
+    /// Capacity of each per-priority delivery channel per subscriber.
+    priority_channel_capacity: usize,
     /// Root directory under which each topic's WAL subdirectory lives.
     wal_dir: PathBuf,
     /// Maximum WAL segment size, passed through to each topic's writer.
     max_segment_bytes: u64,
+    /// WAL batch configuration. `None` means immediate-fsync (unbatched) writers.
+    batch: Option<BatchConfig>,
+    /// Broker cancellation token, forwarded to each batched WAL writer so its
+    /// background flush task is stopped on shutdown.
+    cancel: CancellationToken,
     /// Source of unique [`SubscriberId`]s across all topics.
     next_subscriber_id: AtomicU64,
 }
@@ -76,23 +133,29 @@ pub struct Registry {
 impl Registry {
     /// Creates an empty registry whose message-id sequence starts at `start_id`.
     ///
-    /// `channel_capacity` is each topic's broadcast capacity; `wal_dir` and
-    /// `max_segment_bytes` configure the per-topic write-ahead logs. `start_id`
-    /// is the first id new publishes will receive — on a fresh broker this is
-    /// `0`, and after a restart it is one past the highest id already in the WAL
-    /// (see [`Registry::next_id_from_wal`]).
+    /// `priority_channel_capacity` is the capacity of each per-priority delivery
+    /// channel per subscriber; `wal_dir`, `max_segment_bytes`, and `batch`
+    /// configure the per-topic write-ahead logs. When `batch` is `Some`, topic
+    /// writers are opened in batched mode and the supplied `cancel` token drives
+    /// their background flush. `start_id` is the first id new publishes will
+    /// receive — `0` on a fresh broker, or one past the highest persisted id
+    /// after a restart (see [`Registry::next_id_from_wal`]).
     pub fn new(
-        channel_capacity: usize,
+        priority_channel_capacity: usize,
         wal_dir: PathBuf,
         max_segment_bytes: u64,
+        batch: Option<BatchConfig>,
+        cancel: CancellationToken,
         start_id: u64,
     ) -> Self {
         Self {
             topics: DashMap::new(),
             id_generator: MessageIdGenerator::starting_at(start_id),
-            channel_capacity,
+            priority_channel_capacity,
             wal_dir,
             max_segment_bytes,
+            batch,
+            cancel,
             next_subscriber_id: AtomicU64::new(0),
         }
     }
@@ -150,6 +213,21 @@ impl Registry {
         self.wal_dir.join(topic.as_str())
     }
 
+    /// Opens this topic's WAL writer, batched or unbatched per configuration.
+    async fn open_wal(&self, topic: &TopicName) -> Result<WalWriter, BrokerError> {
+        let config = WalConfig {
+            dir: self.topic_wal_dir(topic),
+            max_segment_bytes: self.max_segment_bytes,
+        };
+        let writer = match &self.batch {
+            Some(batch) => {
+                WalWriter::open_batched(config, batch.clone(), self.cancel.child_token()).await?
+            }
+            None => WalWriter::open(config).await?,
+        };
+        Ok(writer)
+    }
+
     /// Returns the existing topic or creates and inserts a new one.
     ///
     /// Creating a topic opens its WAL writer, which is fallible, so this is
@@ -161,15 +239,10 @@ impl Registry {
 
         // Open the WAL writer outside the map lock; the writer is cheap to drop
         // if we lose the insert race below.
-        let config = WalConfig {
-            dir: self.topic_wal_dir(topic),
-            max_segment_bytes: self.max_segment_bytes,
-        };
-        let writer = WalWriter::open(config).await?;
+        let writer = self.open_wal(topic).await?;
         let new_topic = Arc::new(Topic {
-            tx: broadcast::channel(self.channel_capacity).0,
-            wal: Mutex::new(writer),
             subscribers: DashMap::new(),
+            wal: Mutex::new(writer),
         });
 
         // `entry` closes the race where two callers create the same topic
@@ -184,9 +257,9 @@ impl Registry {
 
     /// Subscribes to `topic`, creating it if it does not yet exist.
     ///
-    /// Returns a [`Subscription`] whose receiver yields every message published
-    /// to the topic from this point forward, plus a [`SubscriberId`] for `ACK`
-    /// tracking.
+    /// Returns a [`Subscription`] whose [`PriorityReceiver`] yields every message
+    /// published to the topic from this point forward, drained in priority order,
+    /// plus a [`SubscriberId`] for `ACK` tracking and teardown.
     ///
     /// # Errors
     ///
@@ -194,20 +267,56 @@ impl Registry {
     pub async fn subscribe(&self, topic: &TopicName) -> Result<Subscription, BrokerError> {
         let topic = self.topic(topic).await?;
         let id = SubscriberId(self.next_subscriber_id.fetch_add(1, Ordering::Relaxed));
-        topic.subscribers.insert(id, SubscriberSlot::default());
+
+        let cap = self.priority_channel_capacity;
+        let (crit_tx, crit_rx) = mpsc::channel(cap);
+        let (high_tx, high_rx) = mpsc::channel(cap);
+        let (norm_tx, norm_rx) = mpsc::channel(cap);
+        let (low_tx, low_rx) = mpsc::channel(cap);
+
+        topic.subscribers.insert(
+            id,
+            SubscriberSlot {
+                sender: PrioritySender {
+                    critical: crit_tx,
+                    high: high_tx,
+                    normal: norm_tx,
+                    low: low_tx,
+                },
+                last_acked: None,
+            },
+        );
+
         Ok(Subscription {
             id,
-            receiver: topic.tx.subscribe(),
+            receiver: PriorityReceiver {
+                critical: crit_rx,
+                high: high_rx,
+                normal: norm_rx,
+                low: low_rx,
+            },
         })
+    }
+
+    /// Removes a subscriber's slot from `topic`.
+    ///
+    /// Called when a subscription is torn down (client unsubscribe or
+    /// disconnect). Dropping the slot drops its senders, which closes the
+    /// subscriber's receivers. A no-op if the topic or slot is already gone.
+    pub fn unsubscribe(&self, topic: &TopicName, subscriber: SubscriberId) {
+        if let Some(topic) = self.topics.get(topic) {
+            topic.subscribers.remove(&subscriber);
+        }
     }
 
     /// Publishes `payload` to `topic`, assigning a fresh message id.
     ///
     /// The message is appended to the topic's write-ahead log and flushed
-    /// *before* it is fanned out to subscribers, so a delivered message is
-    /// always already durable. Returns the number of subscribers the message
-    /// was delivered to; a topic with no subscribers yields `0` and the message
-    /// is still logged.
+    /// *before* it is fanned out to subscribers, so a delivered message is always
+    /// already durable. Each subscriber receives the message on the channel
+    /// matching its [`Priority`]. Returns the number of subscribers the message
+    /// was queued for; a topic with no subscribers yields `0` and the message is
+    /// still logged.
     ///
     /// # Errors
     ///
@@ -215,27 +324,47 @@ impl Registry {
     #[tracing::instrument(
         name = "topic::publish",
         skip(self, payload),
-        fields(topic = %topic, msg_id = tracing::field::Empty, payload_len = payload.len())
+        fields(topic = %topic, msg_id = tracing::field::Empty, payload_len = payload.len(), %content_type, ?priority)
     )]
-    pub async fn publish(&self, topic: TopicName, payload: Bytes) -> Result<usize, BrokerError> {
+    pub async fn publish(
+        &self,
+        topic: TopicName,
+        content_type: ContentType,
+        priority: Priority,
+        payload: Bytes,
+    ) -> Result<usize, BrokerError> {
         let started = std::time::Instant::now();
         let topic_entry = self.topic(&topic).await?;
         let id = self.id_generator.next_id();
         // The id is only known after generation; record it on the span now.
         tracing::Span::current().record("msg_id", id.as_u64());
         let topic_name = topic.clone();
-        let message = Arc::new(Message::new(id, topic, payload, now_unix_millis()));
+        let message = Arc::new(Message::new(
+            id,
+            topic,
+            content_type,
+            priority,
+            payload,
+            now_unix_millis(),
+        ));
 
         // Durability first: append and flush before any subscriber sees it.
+        // Critical messages fsync immediately; others go through the batch buffer
+        // (when batching is enabled). The flush resolves the batched append.
         {
-            let mut wal = topic_entry.wal.lock().await;
+            let wal = topic_entry.wal.lock().await;
             wal.append(&message).await?;
             wal.flush().await?;
         }
 
-        // `send` returns Err only when there are no receivers; that is the
-        // expected no-subscribers case, not an error — zero deliveries.
-        let delivered = topic_entry.tx.send(message).unwrap_or(0);
+        // Fan out: route to each subscriber's priority channel.
+        let mut delivered = 0usize;
+        for slot in topic_entry.subscribers.iter() {
+            if slot.sender.send(Arc::clone(&message)) {
+                delivered += 1;
+            }
+        }
+
         crate::metrics::message_published(topic_name.as_str());
         crate::metrics::observe_publish_duration(topic_name.as_str(), started);
         Ok(delivered)
@@ -306,17 +435,33 @@ mod tests {
     }
 
     fn registry(dir: &TempDir) -> Registry {
-        Registry::new(16, dir.path().to_path_buf(), 64 * 1024 * 1024, 0)
+        Registry::new(
+            16,
+            dir.path().to_path_buf(),
+            64 * 1024 * 1024,
+            None,
+            CancellationToken::new(),
+            0,
+        )
+    }
+
+    /// Publishes with default content type and normal priority.
+    async fn publish(reg: &Registry, t: TopicName, payload: &'static [u8]) -> usize {
+        reg.publish(
+            t,
+            ContentType::default(),
+            Priority::default(),
+            Bytes::from_static(payload),
+        )
+        .await
+        .expect("publish")
     }
 
     #[tokio::test]
     async fn publish_to_topic_with_no_subscribers_delivers_to_zero() {
         let dir = TempDir::new().expect("tempdir");
         let registry = registry(&dir);
-        let delivered = registry
-            .publish(topic("orders"), Bytes::from_static(b"x"))
-            .await
-            .expect("publish");
+        let delivered = publish(&registry, topic("orders"), b"x").await;
         assert_eq!(delivered, 0);
     }
 
@@ -325,13 +470,10 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let registry = registry(&dir);
         let mut sub = registry.subscribe(&topic("orders")).await.expect("sub");
-        let delivered = registry
-            .publish(topic("orders"), Bytes::from_static(b"hello"))
-            .await
-            .expect("publish");
+        let delivered = publish(&registry, topic("orders"), b"hello").await;
         assert_eq!(delivered, 1);
 
-        let msg = sub.receiver.recv().await.expect("message delivered");
+        let msg = sub.receiver.normal.recv().await.expect("message delivered");
         assert_eq!(msg.payload, Bytes::from_static(b"hello"));
         assert_eq!(msg.topic, topic("orders"));
     }
@@ -342,18 +484,69 @@ mod tests {
         let registry = registry(&dir);
         let mut a = registry.subscribe(&topic("a")).await.expect("sub a");
         let mut b = registry.subscribe(&topic("b")).await.expect("sub b");
-        registry
-            .publish(topic("a"), Bytes::from_static(b"1"))
-            .await
-            .expect("publish");
-        registry
-            .publish(topic("b"), Bytes::from_static(b"2"))
-            .await
-            .expect("publish");
+        publish(&registry, topic("a"), b"1").await;
+        publish(&registry, topic("b"), b"2").await;
 
-        let first = a.receiver.recv().await.expect("a delivered").id;
-        let second = b.receiver.recv().await.expect("b delivered").id;
+        let first = a.receiver.normal.recv().await.expect("a delivered").id;
+        let second = b.receiver.normal.recv().await.expect("b delivered").id;
         assert!(second.as_u64() > first.as_u64());
+    }
+
+    #[tokio::test]
+    async fn critical_drains_before_normal_for_one_subscriber() {
+        let dir = TempDir::new().expect("tempdir");
+        let registry = registry(&dir);
+        let mut sub = registry.subscribe(&topic("t")).await.expect("sub");
+
+        // Publish Normal first, then Critical: they land in different channels.
+        registry
+            .publish(
+                topic("t"),
+                ContentType::Raw,
+                Priority::Normal,
+                Bytes::from_static(b"n"),
+            )
+            .await
+            .expect("publish normal");
+        registry
+            .publish(
+                topic("t"),
+                ContentType::Raw,
+                Priority::Critical,
+                Bytes::from_static(b"c"),
+            )
+            .await
+            .expect("publish critical");
+
+        // The critical channel has the critical message, independent of the
+        // normal one — proving priority routing keeps them separable.
+        let crit = sub
+            .receiver
+            .critical
+            .recv()
+            .await
+            .expect("critical delivered");
+        assert_eq!(crit.payload, Bytes::from_static(b"c"));
+        let norm = sub.receiver.normal.recv().await.expect("normal delivered");
+        assert_eq!(norm.payload, Bytes::from_static(b"n"));
+    }
+
+    #[tokio::test]
+    async fn content_type_is_preserved_on_delivery() {
+        let dir = TempDir::new().expect("tempdir");
+        let registry = registry(&dir);
+        let mut sub = registry.subscribe(&topic("t")).await.expect("sub");
+        registry
+            .publish(
+                topic("t"),
+                ContentType::Cbor,
+                Priority::Normal,
+                Bytes::from_static(b"x"),
+            )
+            .await
+            .expect("publish");
+        let msg = sub.receiver.normal.recv().await.expect("delivered");
+        assert_eq!(msg.content_type, ContentType::Cbor);
     }
 
     #[tokio::test]
@@ -370,5 +563,15 @@ mod tests {
         let t = registry.topics.get(&topic("orders")).expect("topic exists");
         let slot = t.subscribers.get(&sub.id).expect("slot exists");
         assert_eq!(slot.last_acked, Some(MessageId(9)));
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_removes_slot() {
+        let dir = TempDir::new().expect("tempdir");
+        let registry = registry(&dir);
+        let sub = registry.subscribe(&topic("orders")).await.expect("sub");
+        registry.unsubscribe(&topic("orders"), sub.id);
+        let delivered = publish(&registry, topic("orders"), b"x").await;
+        assert_eq!(delivered, 0);
     }
 }

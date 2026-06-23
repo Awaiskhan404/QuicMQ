@@ -4,11 +4,16 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+pub use quicmq_wal::BatchConfig;
+
 /// The default maximum payload size accepted by the broker: 1 MiB.
 pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 
 /// The default per-topic broadcast channel capacity.
 pub const DEFAULT_TOPIC_CHANNEL_CAPACITY: usize = 1024;
+
+/// The default capacity of each per-priority delivery channel per subscriber.
+pub const DEFAULT_PRIORITY_CHANNEL_CAPACITY: usize = 1024;
 
 /// The default maximum WAL segment size: 64 MiB.
 pub const DEFAULT_MAX_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
@@ -72,6 +77,13 @@ pub struct BrokerConfig {
     /// The default per-connection publish rate limit. `None` disables rate
     /// limiting: every connection may publish without throttling.
     pub default_rate_limit: Option<RateLimitConfig>,
+    /// WAL batch configuration. `None` means immediate fsync per message (safer,
+    /// slower). `Some` enables batched WAL writes, where non-critical messages
+    /// are fsynced together; `Priority::Critical` always fsyncs immediately.
+    pub batch: Option<BatchConfig>,
+    /// Capacity of each per-priority delivery channel, per subscriber. Four such
+    /// channels (Critical/High/Normal/Low) exist per subscriber.
+    pub priority_channel_capacity: usize,
 }
 
 impl BrokerConfig {
@@ -88,6 +100,8 @@ impl BrokerConfig {
             max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
             metrics_addr: None,
             default_rate_limit: None,
+            batch: None,
+            priority_channel_capacity: DEFAULT_PRIORITY_CHANNEL_CAPACITY,
         }
     }
 }

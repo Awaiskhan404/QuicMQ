@@ -2,8 +2,11 @@
 //!
 //! ```text
 //! quicmq pub <topic> <message>     publish a message and exit
+//!   [--content-type <type>]        default: text
+//!   [--priority <level>]           default: normal
 //! quicmq sub <topic>               subscribe and print messages until interrupted
 //! quicmq sub <topic> --replay <id> replay WAL history from <id>, then live
+//! quicmq sub <topic> --filter-content-type <type>  print only matching messages
 //! ```
 //!
 //! `--addr` selects the broker, defaulting to `127.0.0.1:4242`. For local
@@ -13,8 +16,8 @@ use std::net::SocketAddr;
 
 use anyhow::Context;
 use bytes::Bytes;
-use clap::{Parser, Subcommand};
-use quicmq_client::{ClientConfig, QuicMQClient};
+use clap::{Parser, Subcommand, ValueEnum};
+use quicmq_client::{ClientConfig, MessageContentType, MessagePriority, QuicMQClient};
 use quicmq_core::{MessageId, TopicName};
 
 /// Command-line publisher and subscriber for quicmq.
@@ -38,6 +41,12 @@ enum Command {
         topic: String,
         /// The message payload (UTF-8).
         message: String,
+        /// The content type to tag the message with. Defaults to `text`.
+        #[arg(long, value_enum, default_value_t = ContentTypeArg::Text)]
+        content_type: ContentTypeArg,
+        /// The delivery priority. Defaults to `normal`.
+        #[arg(long, value_enum, default_value_t = PriorityArg::Normal)]
+        priority: PriorityArg,
     },
     /// Subscribe to a topic and print messages as they arrive.
     Sub {
@@ -49,7 +58,88 @@ enum Command {
         /// delivered. `--replay 0` replays the topic's entire history first.
         #[arg(long, value_name = "id")]
         replay: Option<u64>,
+        /// Print only messages of this content type; others are skipped at the
+        /// CLI (the broker still delivers every message).
+        #[arg(long, value_enum, value_name = "type")]
+        filter_content_type: Option<ContentTypeArg>,
     },
+}
+
+/// CLI spelling of [`MessageContentType`]. The wire enum is `#[non_exhaustive]`,
+/// so the CLI keeps its own closed mirror and maps across explicitly.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum ContentTypeArg {
+    Raw,
+    Json,
+    Protobuf,
+    Msgpack,
+    Cbor,
+    Avro,
+    Text,
+    Arrow,
+    SomeIp,
+    Can,
+    Nmea,
+    Uds,
+    Autosar,
+    DdsCdr,
+    Ros2,
+    OpcUa,
+    Modbus,
+    Dnp3,
+    Iec61850,
+    Matter,
+    Coap,
+    Lwm2m,
+}
+
+impl From<ContentTypeArg> for MessageContentType {
+    fn from(arg: ContentTypeArg) -> Self {
+        match arg {
+            ContentTypeArg::Raw => MessageContentType::Raw,
+            ContentTypeArg::Json => MessageContentType::Json,
+            ContentTypeArg::Protobuf => MessageContentType::Protobuf,
+            ContentTypeArg::Msgpack => MessageContentType::MessagePack,
+            ContentTypeArg::Cbor => MessageContentType::Cbor,
+            ContentTypeArg::Avro => MessageContentType::Avro,
+            ContentTypeArg::Text => MessageContentType::Text,
+            ContentTypeArg::Arrow => MessageContentType::ArrowIpc,
+            ContentTypeArg::SomeIp => MessageContentType::SomeIp,
+            ContentTypeArg::Can => MessageContentType::CanFrame,
+            ContentTypeArg::Nmea => MessageContentType::Nmea,
+            ContentTypeArg::Uds => MessageContentType::Uds,
+            ContentTypeArg::Autosar => MessageContentType::AutosarPdu,
+            ContentTypeArg::DdsCdr => MessageContentType::DdsCdr,
+            ContentTypeArg::Ros2 => MessageContentType::Ros2Msg,
+            ContentTypeArg::OpcUa => MessageContentType::OpcUaBinary,
+            ContentTypeArg::Modbus => MessageContentType::ModbusRtu,
+            ContentTypeArg::Dnp3 => MessageContentType::Dnp3,
+            ContentTypeArg::Iec61850 => MessageContentType::Iec61850,
+            ContentTypeArg::Matter => MessageContentType::MatterTlv,
+            ContentTypeArg::Coap => MessageContentType::CoapPayload,
+            ContentTypeArg::Lwm2m => MessageContentType::Lwm2mTlv,
+        }
+    }
+}
+
+/// CLI spelling of [`MessagePriority`].
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum PriorityArg {
+    Critical,
+    High,
+    Normal,
+    Low,
+}
+
+impl From<PriorityArg> for MessagePriority {
+    fn from(arg: PriorityArg) -> Self {
+        match arg {
+            PriorityArg::Critical => MessagePriority::Critical,
+            PriorityArg::High => MessagePriority::High,
+            PriorityArg::Normal => MessagePriority::Normal,
+            PriorityArg::Low => MessagePriority::Low,
+        }
+    }
 }
 
 #[tokio::main]
@@ -67,8 +157,34 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Command::Pub { topic, message } => publish(cli.addr, topic, message).await,
-        Command::Sub { topic, replay } => subscribe(cli.addr, topic, replay).await,
+        Command::Pub {
+            topic,
+            message,
+            content_type,
+            priority,
+        } => {
+            publish(
+                cli.addr,
+                topic,
+                message,
+                content_type.into(),
+                priority.into(),
+            )
+            .await
+        }
+        Command::Sub {
+            topic,
+            replay,
+            filter_content_type,
+        } => {
+            subscribe(
+                cli.addr,
+                topic,
+                replay,
+                filter_content_type.map(MessageContentType::from),
+            )
+            .await
+        }
     }
 }
 
@@ -81,12 +197,23 @@ async fn connect(addr: SocketAddr) -> anyhow::Result<QuicMQClient> {
 }
 
 /// Publishes a single message and waits for the broker to acknowledge it.
-async fn publish(addr: SocketAddr, topic: String, message: String) -> anyhow::Result<()> {
+async fn publish(
+    addr: SocketAddr,
+    topic: String,
+    message: String,
+    content_type: MessageContentType,
+    priority: MessagePriority,
+) -> anyhow::Result<()> {
     let topic = TopicName::new(&topic).with_context(|| format!("invalid topic {topic:?}"))?;
     let client = connect(addr).await?;
 
     client
-        .publish(topic.clone(), Bytes::from(message.into_bytes()))
+        .publish_typed(
+            topic.clone(),
+            Bytes::from(message.into_bytes()),
+            content_type,
+            priority,
+        )
         .await
         .context("failed to publish message")?;
 
@@ -94,7 +221,7 @@ async fn publish(addr: SocketAddr, topic: String, message: String) -> anyhow::Re
     client.flush().await.context("failed to flush publish")?;
     client.close();
 
-    println!("published to {topic}");
+    println!("published to {topic} ({content_type}, {priority:?})");
     Ok(())
 }
 
@@ -103,7 +230,12 @@ async fn publish(addr: SocketAddr, topic: String, message: String) -> anyhow::Re
 /// When `replay` is `Some(offset)`, a `REPLAY` is requested after subscribing so
 /// the broker streams WAL history from `offset` ahead of live delivery; replayed
 /// and live messages arrive on the same subscription.
-async fn subscribe(addr: SocketAddr, topic: String, replay: Option<u64>) -> anyhow::Result<()> {
+async fn subscribe(
+    addr: SocketAddr,
+    topic: String,
+    replay: Option<u64>,
+    filter_content_type: Option<MessageContentType>,
+) -> anyhow::Result<()> {
     let topic = TopicName::new(&topic).with_context(|| format!("invalid topic {topic:?}"))?;
     let client = connect(addr).await?;
     let mut subscriber = client
@@ -121,6 +253,9 @@ async fn subscribe(addr: SocketAddr, topic: String, replay: Option<u64>) -> anyh
         eprintln!("requested replay of {topic} from id {offset}");
     }
 
+    if let Some(filter) = filter_content_type {
+        eprintln!("filtering to content type {filter}");
+    }
     eprintln!("subscribed to {topic}; waiting for messages (Ctrl-C to stop)");
 
     loop {
@@ -132,7 +267,14 @@ async fn subscribe(addr: SocketAddr, topic: String, replay: Option<u64>) -> anyh
                 return Ok(());
             }
             result = subscriber.next() => match result {
-                Ok(message) => print_message(&message),
+                Ok(message) => {
+                    // When a filter is set, silently skip non-matching messages;
+                    // the broker still delivered them, but the CLI only prints
+                    // the requested content type.
+                    if filter_content_type.is_none_or(|f| f == message.content_type) {
+                        print_message(&message);
+                    }
+                }
                 Err(e) => {
                     // The connection closed (for example, broker shutdown).
                     return Err(anyhow::Error::new(e).context("subscription ended"));
@@ -142,8 +284,12 @@ async fn subscribe(addr: SocketAddr, topic: String, replay: Option<u64>) -> anyh
     }
 }
 
-/// Prints a delivered message: its id, topic, and payload as UTF-8 (lossy).
+/// Prints a delivered message: its id, topic, content type, priority, and
+/// payload as UTF-8 (lossy).
 fn print_message(message: &quicmq_core::Message) {
     let body = String::from_utf8_lossy(&message.payload);
-    println!("[{}] {} {}", message.id, message.topic, body);
+    println!(
+        "[{}] {} ({}, {:?}) {}",
+        message.id, message.topic, message.content_type, message.priority, body
+    );
 }

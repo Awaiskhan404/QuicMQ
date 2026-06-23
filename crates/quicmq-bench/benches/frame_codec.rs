@@ -7,12 +7,14 @@
 use bytes::Bytes;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use quicmq_core::codec::{decode_frame, encode_frame};
-use quicmq_core::{Frame, TopicName};
+use quicmq_core::{ContentType, Frame, Priority, TopicName};
 
 /// Builds a `PUBLISH` frame on `topic` carrying `size` payload bytes.
 fn publish_frame(size: usize) -> Frame {
     Frame::Publish {
         topic: TopicName::new("bench.topic").expect("valid topic"),
+        content_type: ContentType::Raw,
+        priority: Priority::Normal,
         payload: Bytes::from(vec![0xABu8; size]),
     }
 }

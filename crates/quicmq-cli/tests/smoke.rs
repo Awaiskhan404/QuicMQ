@@ -135,3 +135,158 @@ fn cli_sub_receives_message_published_concurrently() {
     cancel.cancel();
     broker_thread.join().expect("broker thread joins");
 }
+
+// ── Phase 5: content-type and priority flags ──────────────────────────────
+
+/// Runs `quicmq pub` with extra args and returns its captured stdout, asserting
+/// a zero exit.
+fn run_pub(addr: SocketAddr, args: &[&str]) -> String {
+    let mut full = vec!["--addr".to_string(), addr.to_string(), "pub".to_string()];
+    full.extend(args.iter().map(|s| s.to_string()));
+    let out = Command::new(BIN)
+        .args(&full)
+        .stderr(Stdio::null())
+        .output()
+        .expect("spawn quicmq pub");
+    assert!(out.status.success(), "quicmq pub should exit zero");
+    String::from_utf8(out.stdout).expect("utf8 stdout")
+}
+
+#[test]
+fn cli_pub_with_content_type_json_succeeds() {
+    let (addr, cancel, broker_thread) = start_broker();
+    let stdout = run_pub(addr, &["t", "{\"a\":1}", "--content-type", "json"]);
+    assert!(
+        stdout.contains("json"),
+        "stdout should note json: {stdout:?}"
+    );
+    cancel.cancel();
+    broker_thread.join().expect("broker thread joins");
+}
+
+#[test]
+fn cli_pub_with_priority_critical_succeeds() {
+    let (addr, cancel, broker_thread) = start_broker();
+    let stdout = run_pub(addr, &["t", "stop", "--priority", "critical"]);
+    assert!(
+        stdout.contains("Critical"),
+        "stdout should note critical priority: {stdout:?}"
+    );
+    cancel.cancel();
+    broker_thread.join().expect("broker thread joins");
+}
+
+#[test]
+fn cli_pub_default_content_type_is_text() {
+    let (addr, cancel, broker_thread) = start_broker();
+    let stdout = run_pub(addr, &["t", "hello"]);
+    assert!(
+        stdout.contains("text"),
+        "default content type should be text: {stdout:?}"
+    );
+    cancel.cancel();
+    broker_thread.join().expect("broker thread joins");
+}
+
+#[test]
+fn cli_pub_default_priority_is_normal() {
+    let (addr, cancel, broker_thread) = start_broker();
+    let stdout = run_pub(addr, &["t", "hello"]);
+    assert!(
+        stdout.contains("Normal"),
+        "default priority should be normal: {stdout:?}"
+    );
+    cancel.cancel();
+    broker_thread.join().expect("broker thread joins");
+}
+
+#[test]
+fn cli_sub_filter_content_type_only_prints_matching() {
+    let (addr, cancel, broker_thread) = start_broker();
+
+    // Subscribe filtering to json; capture stdout lines over a channel.
+    let mut sub = Command::new(BIN)
+        .args([
+            "--addr",
+            &addr.to_string(),
+            "sub",
+            "filtered",
+            "--filter-content-type",
+            "json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn quicmq sub");
+    let stdout = sub.stdout.take().expect("child stdout");
+    let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    // Bounded retry against the registration race: each round publishes one text
+    // (must be filtered out) and one json (must be printed). The first line the
+    // subscriber prints must be a json message, never the text one.
+    let mut printed: Option<String> = None;
+    for attempt in 0..100 {
+        let text_payload = format!("text-{attempt}");
+        assert!(Command::new(BIN)
+            .args([
+                "--addr",
+                &addr.to_string(),
+                "pub",
+                "filtered",
+                &text_payload,
+                "--content-type",
+                "text",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("spawn pub text")
+            .success());
+        let json_payload = format!("{{\"n\":{attempt}}}");
+        assert!(Command::new(BIN)
+            .args([
+                "--addr",
+                &addr.to_string(),
+                "pub",
+                "filtered",
+                &json_payload,
+                "--content-type",
+                "json",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("spawn pub json")
+            .success());
+
+        if let Ok(line) = line_rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            printed = Some(line);
+            break;
+        }
+    }
+
+    let line = printed.expect("subscriber printed a json message");
+    // The printed line must be the json message and must not be a text one.
+    assert!(
+        line.contains("json"),
+        "printed line should be json: {line:?}"
+    );
+    assert!(
+        !line.contains("text-"),
+        "text messages must be filtered out: {line:?}"
+    );
+
+    let _ = sub.kill();
+    let _ = sub.wait();
+    drop(line_rx);
+    let _ = reader.join();
+    cancel.cancel();
+    broker_thread.join().expect("broker thread joins");
+}

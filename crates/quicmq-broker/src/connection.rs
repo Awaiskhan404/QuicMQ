@@ -71,13 +71,17 @@ struct Subscription {
 }
 
 impl Subscription {
-    /// Aborts the subscription's tasks. Dropping `delivery_tx` lets the writer
-    /// finish its stream cleanly once the forwarder is gone, and the gauge is
+    /// Aborts the subscription's tasks and removes its slot from the registry.
+    ///
+    /// Dropping `delivery_tx` lets the writer finish its stream cleanly once the
+    /// forwarder is gone; removing the registry slot drops the priority senders
+    /// so a later publish no longer counts this subscriber; and the gauge is
     /// decremented to mirror the increment at subscribe time.
-    fn shutdown(self) {
+    fn shutdown(self, registry: &Registry) {
         self.forwarder.abort();
         drop(self.delivery_tx);
         self.writer.abort();
+        registry.unsubscribe(&self.topic, self.subscriber_id);
         broker_metrics::subscription_closed(self.topic.as_str());
     }
 }
@@ -198,7 +202,7 @@ impl ConnectionHandler {
 
         // Tear down: stop each subscription's tasks, then end the control writer.
         for (_, sub) in subscriptions.drain() {
-            sub.shutdown();
+            sub.shutdown(&self.registry);
         }
         drop(out_tx);
         // Awaiting the writer flushes buffered control frames; ignore a JoinError.
@@ -302,8 +306,13 @@ impl ConnectionHandler {
                 self.handle_subscribe(topic, out_tx, connection, subscriptions)
                     .await?;
             }
-            Frame::Publish { topic, payload } => {
-                self.handle_publish(topic, payload, out_tx, rate_limiter)
+            Frame::Publish {
+                topic,
+                content_type,
+                priority,
+                payload,
+            } => {
+                self.handle_publish(topic, content_type, priority, payload, out_tx, rate_limiter)
                     .await?;
             }
             Frame::Ack { msg_id } => {
@@ -406,6 +415,8 @@ impl ConnectionHandler {
     async fn handle_publish(
         &self,
         topic: TopicName,
+        content_type: quicmq_core::ContentType,
+        priority: quicmq_core::Priority,
         payload: bytes::Bytes,
         out_tx: &mpsc::Sender<Frame>,
         rate_limiter: &mut Option<crate::rate_limit::PublishRateLimiter>,
@@ -440,7 +451,11 @@ impl ConnectionHandler {
             return Ok(());
         }
 
-        match self.registry.publish(topic, payload).await {
+        match self
+            .registry
+            .publish(topic, content_type, priority, payload)
+            .await
+        {
             Ok(delivered) => debug!(delivered, "published"),
             Err(e) => {
                 // A WAL failure means we cannot guarantee durability; surface it
@@ -588,48 +603,119 @@ async fn delivery_writer_task(
     }
 }
 
-/// Waits on a subscription and forwards each live message as a `DELIVER` frame
-/// onto the topic's delivery channel.
+/// Drains a subscriber's four priority channels in strict priority order and
+/// forwards each message as a `DELIVER` frame onto the topic's delivery channel.
+///
+/// Ordering is enforced two ways. First, before blocking, both the Critical and
+/// High channels are drained non-blocking so a queued higher-priority message is
+/// never overtaken by a lower one. Second, the blocking `select!` is `biased`:
+/// tokio evaluates its branches top-to-bottom instead of randomly, so when more
+/// than one channel is ready Critical wins over High over Normal over Low.
 ///
 /// `connection_id` labels the `messages_delivered_total` counter as the
 /// `subscriber_id`, so deliveries are attributable to the connection that
 /// received them.
 async fn forwarder_task(
-    mut rx: tokio::sync::broadcast::Receiver<Arc<Message>>,
+    mut rx: crate::registry::PriorityReceiver,
     delivery_tx: mpsc::Sender<Frame>,
     connection_id: Uuid,
     cancel: CancellationToken,
 ) {
-    use tokio::sync::broadcast::error::RecvError;
-
     loop {
-        tokio::select! {
-            received = rx.recv() => match received {
-                Ok(message) => {
-                    let frame = Frame::Deliver {
-                        id: message.id,
-                        topic: message.topic.clone(),
-                        payload: message.payload.clone(),
-                    };
-                    let topic = message.topic.clone();
-                    // If the delivery channel is closed the stream is gone.
-                    if delivery_tx.send(frame).await.is_err() {
-                        return;
-                    }
-                    broker_metrics::message_delivered(topic.as_str(), connection_id);
+        // First, drain whatever is already queued, strictly highest-priority
+        // first. A lower-priority burst can never jump a queued Critical because
+        // every higher channel is checked before any lower one is touched.
+        match try_recv_in_priority_order(&mut rx) {
+            // A message was ready: forward it and re-check from the top.
+            TryDrain::Message(message) => {
+                if !forward(&delivery_tx, message, connection_id).await {
+                    return;
                 }
-                // This subscriber fell behind and lost `n` live messages. The
-                // client can recover them with REPLAY from its last ack; here we
-                // just record the gap.
-                Err(RecvError::Lagged(n)) => {
-                    warn!(missed = n, "subscriber lagged; messages dropped from live stream");
-                }
-                // The topic's sender was dropped: no more messages will arrive.
-                Err(RecvError::Closed) => return,
-            },
+                continue;
+            }
+            // Every channel is closed and empty: the subscriber slot is gone.
+            TryDrain::AllClosed => return,
+            // Nothing ready right now, but at least one channel is still open.
+            TryDrain::Empty => {}
+        }
+
+        // Block until any channel becomes ready, with priority bias so that if
+        // several wake together the highest wins. The message that wakes us is
+        // forwarded immediately; the next loop iteration re-drains in priority
+        // order. A `None` (a closed channel) is ignored — we loop back to the
+        // non-blocking drain, which only returns once *every* channel is closed,
+        // so one closed channel never ends the forwarder while lower-priority
+        // ones still hold messages.
+        let woken = tokio::select! {
+            biased;
+            m = rx.critical.recv() => m,
+            m = rx.high.recv() => m,
+            m = rx.normal.recv() => m,
+            m = rx.low.recv() => m,
             _ = cancel.cancelled() => return,
+        };
+        if let Some(message) = woken {
+            if !forward(&delivery_tx, message, connection_id).await {
+                return;
+            }
         }
     }
+}
+
+/// The outcome of one non-blocking priority drain attempt.
+enum TryDrain {
+    /// A message was dequeued from the highest non-empty channel.
+    Message(Arc<Message>),
+    /// No channel had a message ready, but at least one is still open.
+    Empty,
+    /// Every channel is closed and drained: the subscriber is gone.
+    AllClosed,
+}
+
+/// Tries to dequeue one message, checking Critical, then High, Normal, Low.
+///
+/// Returns the first message found. If none is ready, returns [`TryDrain::Empty`]
+/// when any channel is still open, or [`TryDrain::AllClosed`] when all four are
+/// closed and empty.
+fn try_recv_in_priority_order(rx: &mut crate::registry::PriorityReceiver) -> TryDrain {
+    use tokio::sync::mpsc::error::TryRecvError;
+
+    let mut all_closed = true;
+    for channel in [&mut rx.critical, &mut rx.high, &mut rx.normal, &mut rx.low] {
+        match channel.try_recv() {
+            Ok(message) => return TryDrain::Message(message),
+            Err(TryRecvError::Empty) => all_closed = false,
+            Err(TryRecvError::Disconnected) => {}
+        }
+    }
+    if all_closed {
+        TryDrain::AllClosed
+    } else {
+        TryDrain::Empty
+    }
+}
+
+/// Encodes `message` as a `DELIVER` frame and sends it on the delivery channel,
+/// recording the delivery metric. Returns `false` if the channel is closed
+/// (the stream is gone), signalling the forwarder to stop.
+async fn forward(
+    delivery_tx: &mpsc::Sender<Frame>,
+    message: Arc<Message>,
+    connection_id: Uuid,
+) -> bool {
+    let topic = message.topic.clone();
+    let frame = Frame::Deliver {
+        msg_id: message.id,
+        topic: message.topic.clone(),
+        content_type: message.content_type,
+        priority: message.priority,
+        payload: message.payload.clone(),
+    };
+    if delivery_tx.send(frame).await.is_err() {
+        return false;
+    }
+    broker_metrics::message_delivered(topic.as_str(), connection_id);
+    true
 }
 
 /// Streams WAL history for a topic onto its delivery channel.
@@ -658,8 +744,10 @@ async fn replay_task(
             next = stream.next() => match next {
                 Some(Ok(message)) => {
                     let frame = Frame::Deliver {
-                        id: message.id,
+                        msg_id: message.id,
                         topic: message.topic.clone(),
+                        content_type: message.content_type,
+                        priority: message.priority,
                         payload: message.payload.clone(),
                     };
                     if delivery_tx.send(frame).await.is_err() {
@@ -745,4 +833,140 @@ fn is_disconnect(error: &std::io::Error) -> bool {
 enum ConnError {
     #[error(transparent)]
     Connection(#[from] quinn::ConnectionError),
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use quicmq_core::{ContentType, MessageId, Priority, TopicName};
+
+    use super::*;
+    use crate::registry::PriorityReceiver;
+
+    fn message(id: u64, priority: Priority, body: &'static [u8]) -> Arc<Message> {
+        Arc::new(Message::new(
+            MessageId(id),
+            TopicName::new("t").expect("valid topic"),
+            ContentType::Raw,
+            priority,
+            Bytes::from_static(body),
+            0,
+        ))
+    }
+
+    /// Builds a [`PriorityReceiver`] plus the four senders feeding it, so a test
+    /// can pre-load the channels before running the forwarder.
+    #[allow(clippy::type_complexity)]
+    fn priority_channels() -> (
+        PriorityReceiver,
+        [tokio::sync::mpsc::Sender<Arc<Message>>; 4],
+    ) {
+        let (crit_tx, crit_rx) = mpsc::channel(64);
+        let (high_tx, high_rx) = mpsc::channel(64);
+        let (norm_tx, norm_rx) = mpsc::channel(64);
+        let (low_tx, low_rx) = mpsc::channel(64);
+        (
+            PriorityReceiver {
+                critical: crit_rx,
+                high: high_rx,
+                normal: norm_rx,
+                low: low_rx,
+            },
+            [crit_tx, high_tx, norm_tx, low_tx],
+        )
+    }
+
+    /// Runs the forwarder over a pre-loaded receiver and returns the payloads of
+    /// the `DELIVER` frames it produced, in delivery order. The senders are
+    /// dropped first so the forwarder drains the buffered messages and then ends.
+    async fn drain(rx: PriorityReceiver) -> Vec<Bytes> {
+        let (delivery_tx, mut delivery_rx) = mpsc::channel::<Frame>(64);
+        let cancel = CancellationToken::new();
+        // The forwarder ends once every channel is closed and drained.
+        forwarder_task(rx, delivery_tx, Uuid::nil(), cancel).await;
+        let mut out = Vec::new();
+        while let Ok(frame) = delivery_rx.try_recv() {
+            if let Frame::Deliver { payload, .. } = frame {
+                out.push(payload);
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn critical_message_delivered_before_normal_under_load() {
+        let (rx, tx) = priority_channels();
+        // A burst of Normal messages already queued, then a Critical behind them.
+        for i in 0..20u64 {
+            tx[2]
+                .send(message(i, Priority::Normal, b"n"))
+                .await
+                .expect("send normal");
+        }
+        tx[0]
+            .send(message(99, Priority::Critical, b"c"))
+            .await
+            .expect("send critical");
+        drop(tx);
+
+        let order = drain(rx).await;
+        // Critical is drained first despite arriving after the Normal burst.
+        assert_eq!(order.first(), Some(&Bytes::from_static(b"c")));
+    }
+
+    #[tokio::test]
+    async fn high_priority_delivered_before_normal() {
+        let (rx, tx) = priority_channels();
+        tx[2]
+            .send(message(0, Priority::Normal, b"n"))
+            .await
+            .expect("send normal");
+        tx[1]
+            .send(message(1, Priority::High, b"h"))
+            .await
+            .expect("send high");
+        drop(tx);
+
+        let order = drain(rx).await;
+        assert_eq!(
+            order,
+            vec![Bytes::from_static(b"h"), Bytes::from_static(b"n")]
+        );
+    }
+
+    #[tokio::test]
+    async fn low_priority_delivered_last() {
+        let (rx, tx) = priority_channels();
+        // One message of every priority, queued low-to-high to prove ordering is
+        // by priority, not arrival.
+        tx[3]
+            .send(message(0, Priority::Low, b"l"))
+            .await
+            .expect("send low");
+        tx[2]
+            .send(message(1, Priority::Normal, b"n"))
+            .await
+            .expect("send normal");
+        tx[1]
+            .send(message(2, Priority::High, b"h"))
+            .await
+            .expect("send high");
+        tx[0]
+            .send(message(3, Priority::Critical, b"c"))
+            .await
+            .expect("send critical");
+        drop(tx);
+
+        let order = drain(rx).await;
+        assert_eq!(
+            order,
+            vec![
+                Bytes::from_static(b"c"),
+                Bytes::from_static(b"h"),
+                Bytes::from_static(b"n"),
+                Bytes::from_static(b"l"),
+            ],
+            "drain order must be Critical, High, Normal, Low"
+        );
+    }
 }

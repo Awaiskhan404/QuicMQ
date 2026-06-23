@@ -9,7 +9,7 @@ use tokio::io::{AsyncReadExt, BufReader};
 
 use crate::entry::{decode_entry, Decoded};
 use crate::error::WalError;
-use crate::segment::{scan_segments, segment_path, SegmentId};
+use crate::segment::{scan_segments, segment_path, SegmentId, WAL_FORMAT_VERSION};
 
 /// Reads entries back from the write-ahead log.
 ///
@@ -73,7 +73,7 @@ impl WalReader {
 
         // Walk the segment's entries, keeping the id of the last complete one.
         let mut highest = None;
-        let mut offset = 0usize;
+        let mut offset = entry_start_offset(&buf)?;
         while let Decoded::Entry { message, consumed } =
             decode_entry(&buf[offset..], offset as u64)?
         {
@@ -157,7 +157,7 @@ async fn read_segment_from(path: &Path, from: MessageId) -> Result<Vec<Message>,
     reader.read_to_end(&mut buf).await?;
 
     let mut messages = Vec::new();
-    let mut offset = 0usize;
+    let mut offset = entry_start_offset(&buf)?;
     // Decode entries until the tail no longer holds a complete one. A partial
     // trailing entry (an interrupted write) is the normal end of a segment.
     while let Decoded::Entry { message, consumed } = decode_entry(&buf[offset..], offset as u64)? {
@@ -167,4 +167,22 @@ async fn read_segment_from(path: &Path, from: MessageId) -> Result<Vec<Message>,
         offset += consumed;
     }
     Ok(messages)
+}
+
+/// Validates a segment's leading format version byte and returns the byte offset
+/// at which entry data begins.
+///
+/// An empty buffer (a zero-length segment file) has no version byte and no
+/// entries; it is treated as a clean, empty segment. Any other first byte that
+/// is not [`WAL_FORMAT_VERSION`] — notably `0x01`, the Phase 2–4 format — is
+/// reported as [`WalError::UnsupportedVersion`].
+fn entry_start_offset(buf: &[u8]) -> Result<usize, WalError> {
+    match buf.first() {
+        None => Ok(0),
+        Some(&WAL_FORMAT_VERSION) => Ok(1),
+        Some(&found) => Err(WalError::UnsupportedVersion {
+            found,
+            expected: WAL_FORMAT_VERSION,
+        }),
+    }
 }
