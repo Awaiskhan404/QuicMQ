@@ -21,6 +21,10 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
+/// How long a finishing QUIC control stream waits for the peer to acknowledge
+/// its final frames before the connection may be torn down.
+const FINISH_LINGER: std::time::Duration = std::time::Duration::from_secs(1);
+
 use crate::websocket::WsReader;
 
 /// The wire transport a client connection arrived on.
@@ -172,9 +176,13 @@ pub(crate) async fn quic_control_writer_task(
                     }
                 }
                 // All senders dropped: connection is tearing down. Finish the
-                // stream so the client sees a clean end.
+                // stream so the client sees a clean end, and give the peer a
+                // moment to acknowledge the final frames (such as an ERROR
+                // explaining an imminent close): closing the connection
+                // discards stream data the peer has not yet acknowledged.
                 None => {
                     let _ = send.finish();
+                    let _ = tokio::time::timeout(FINISH_LINGER, send.stopped()).await;
                     return;
                 }
             },

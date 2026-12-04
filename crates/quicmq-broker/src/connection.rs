@@ -40,8 +40,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info_span, warn, Instrument};
 use uuid::Uuid;
 
+use crate::auth::{Authenticator, ConnectionInfo, Principal};
 use crate::config::BrokerConfig;
 use crate::metrics::{self as broker_metrics};
+use crate::rate_limit::PublishRateLimiter;
 use crate::registry::{Registry, SubscriberId};
 use crate::transport::{
     delivery_writer_task, is_disconnect, quic_control_writer_task, ControlReader, DeliveryOpener,
@@ -62,10 +64,22 @@ const CONTROL_CAPACITY: usize = 256;
 /// example a final `ERROR`) before abandoning it.
 const WRITER_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The longest connection-close reason sent with a QUIC close, in bytes.
+const MAX_CLOSE_REASON: usize = 200;
+
+/// Broker-wide state shared by every connection handler.
+pub(crate) struct BrokerContext {
+    pub(crate) registry: Arc<Registry>,
+    pub(crate) config: Arc<BrokerConfig>,
+    /// When set, every connection must authenticate before anything else.
+    pub(crate) authenticator: Option<Arc<dyn Authenticator>>,
+}
+
 /// The transport-specific pieces a connection is served over.
 ///
-/// Built by a transport entry point ([`ConnectionHandler::run_quic`]) and then
-/// consumed by the transport-neutral [`ConnectionHandler::serve`].
+/// Built by a transport entry point ([`ConnectionHandler::run_quic`] or
+/// [`ConnectionHandler::run_websocket`]) and then consumed by the
+/// transport-neutral [`ConnectionHandler::serve`].
 struct Session {
     /// Inbound frames from the client.
     reader: ControlReader,
@@ -75,6 +89,38 @@ struct Session {
     writer: tokio::task::JoinHandle<()>,
     /// Opens one delivery sink per subscription.
     deliveries: DeliveryOpener,
+    /// The QUIC connection, so a failed authentication can close it with a
+    /// reason. `None` for WebSocket, whose writer sends a close frame itself.
+    quic: Option<quinn::Connection>,
+    /// Facts about the connection for the authenticator.
+    info: ConnectionInfo,
+    /// When authentication (if required) must have completed.
+    auth_deadline: tokio::time::Instant,
+}
+
+/// Mutable per-connection state owned by the command loop.
+struct ConnState {
+    /// Who this connection is, fixed for its lifetime.
+    principal: Principal,
+    /// Whether the client has been sent `AUTH_OK`; at most one per connection.
+    auth_acknowledged: bool,
+    /// One entry per active topic subscription on this connection.
+    subscriptions: HashMap<TopicName, Subscription>,
+    /// A per-connection publish rate limiter, present only when the broker is
+    /// configured with a default rate limit. Owned here and never shared, so
+    /// the single-threaded poll-based driving in `handle_publish` is sound.
+    rate_limiter: Option<PublishRateLimiter>,
+}
+
+/// The result of the authentication step.
+enum AuthOutcome {
+    /// The token was verified; the connection is bound to this principal.
+    Accepted(Principal),
+    /// Authentication failed; the reason is sent to the client before the
+    /// connection is closed.
+    Rejected(String),
+    /// The peer went away, or the broker is shutting down.
+    Gone,
 }
 
 /// Per-topic subscription state held by the command loop.
@@ -110,9 +156,8 @@ impl Subscription {
 }
 
 /// Handles a single client connection for its entire lifetime.
-pub struct ConnectionHandler {
-    registry: Arc<Registry>,
-    config: Arc<BrokerConfig>,
+pub(crate) struct ConnectionHandler {
+    ctx: Arc<BrokerContext>,
     cancel: CancellationToken,
     /// A per-connection identifier, generated on accept. Used both as a tracing
     /// span field and as the `subscriber_id` metric label for this connection's
@@ -121,20 +166,20 @@ pub struct ConnectionHandler {
 }
 
 impl ConnectionHandler {
-    /// Creates a handler bound to the shared registry, config, and a child
+    /// Creates a handler bound to the shared broker context and a child
     /// cancellation token derived from the broker's. A fresh `connection_id` is
     /// minted for tracing and metrics.
-    pub fn new(
-        registry: Arc<Registry>,
-        config: Arc<BrokerConfig>,
-        cancel: CancellationToken,
-    ) -> Self {
+    pub(crate) fn new(ctx: Arc<BrokerContext>, cancel: CancellationToken) -> Self {
         Self {
-            registry,
-            config,
+            ctx,
             cancel,
             connection_id: Uuid::new_v4(),
         }
+    }
+
+    /// When a connection accepted now must have finished authenticating.
+    fn auth_deadline(&self) -> tokio::time::Instant {
+        tokio::time::Instant::now() + self.ctx.config.auth_timeout
     }
 
     /// Serves a QUIC connection until the client disconnects or the broker
@@ -147,7 +192,7 @@ impl ConnectionHandler {
     /// The whole connection lifetime runs inside a `connection::run` span
     /// carrying the `connection_id`, so every event and child span emitted while
     /// serving this client is attributed to it.
-    pub async fn run_quic(self, connection: quinn::Connection) {
+    pub(crate) async fn run_quic(self, connection: quinn::Connection) {
         let peer = connection.remote_address();
         let span = info_span!(
             "connection::run",
@@ -173,6 +218,11 @@ impl ConnectionHandler {
 
     /// Accepts the QUIC control stream and serves the connection over it.
     async fn serve_quic(&self, connection: quinn::Connection) -> Result<(), ConnError> {
+        // With an authenticator, the clock starts now: a peer that never even
+        // opens its control stream must not hold the connection open.
+        let auth_deadline = self.auth_deadline();
+        let auth_required = self.ctx.authenticator.is_some();
+
         // The control stream: a single bidi stream the client opens on connect.
         // Accepting it is a distinct lifecycle event, traced under its own span.
         // `Ok(None)` is clean cancellation before the stream opened.
@@ -186,6 +236,12 @@ impl ConnectionHandler {
                         Ok(Some(pair))
                     }
                     _ = self.cancel.cancelled() => Ok(None),
+                    _ = tokio::time::sleep_until(auth_deadline), if auth_required => {
+                        debug!("authentication timed out before the control stream opened");
+                        broker_metrics::auth_failed("timeout");
+                        close_quic(&connection, "authentication timed out");
+                        Ok(None)
+                    }
                 };
             result
         }
@@ -196,6 +252,11 @@ impl ConnectionHandler {
             Some(pair) => pair,
             None => return Ok(()),
         };
+        let info = ConnectionInfo::new(
+            self.connection_id,
+            TransportKind::Quic,
+            connection.remote_address(),
+        );
 
         // A writer task owns the control send stream; the command loop and
         // PING/PONG/ERROR replies write by sending frames down this channel.
@@ -210,7 +271,10 @@ impl ConnectionHandler {
             reader: ControlReader::Quic(recv),
             out_tx,
             writer,
-            deliveries: DeliveryOpener::Quic(connection),
+            deliveries: DeliveryOpener::Quic(connection.clone()),
+            quic: Some(connection),
+            info,
+            auth_deadline,
         })
         .await
     }
@@ -253,6 +317,7 @@ impl ConnectionHandler {
 
             broker_metrics::connection_opened();
             debug!("connection opened");
+            let auth_deadline = self.auth_deadline();
 
             let (sink, stream) = ws.split();
             let (out_tx, out_rx) = mpsc::channel::<Frame>(CONTROL_CAPACITY);
@@ -272,6 +337,9 @@ impl ConnectionHandler {
                     out_tx,
                     writer,
                     deliveries,
+                    quic: None,
+                    info: ConnectionInfo::new(self.connection_id, TransportKind::WebSocket, peer),
+                    auth_deadline,
                 })
                 .await;
 
@@ -287,56 +355,153 @@ impl ConnectionHandler {
 
     /// Serves an established session, whatever its transport, until the client
     /// disconnects or the broker shuts down.
+    ///
+    /// With an authenticator configured the first frame must be a valid
+    /// `AUTH`; otherwise the client is told why and the connection is closed.
     async fn serve(&self, session: Session) -> Result<(), ConnError> {
         let Session {
             mut reader,
             out_tx,
             writer,
             deliveries,
+            quic,
+            info,
+            auth_deadline,
         } = session;
 
-        // One entry per active topic subscription on this connection.
-        let mut subscriptions: HashMap<TopicName, Subscription> = HashMap::new();
+        let authenticated = match &self.ctx.authenticator {
+            Some(authenticator) => {
+                let outcome = self
+                    .authenticate(authenticator.as_ref(), &mut reader, &info, auth_deadline)
+                    .await;
+                match outcome {
+                    AuthOutcome::Accepted(principal) => Some(principal),
+                    AuthOutcome::Rejected(reason) => {
+                        let _ = out_tx
+                            .send(Frame::Error {
+                                code: ErrorCode::AuthenticationFailed,
+                                message: reason.clone(),
+                            })
+                            .await;
+                        // Drain the ERROR to the client before closing, so it
+                        // learns why rather than seeing a bare disconnect.
+                        self.finish(out_tx, deliveries, writer).await;
+                        if let Some(connection) = &quic {
+                            close_quic(connection, &reason);
+                        }
+                        return Ok(());
+                    }
+                    AuthOutcome::Gone => {
+                        self.finish(out_tx, deliveries, writer).await;
+                        return Ok(());
+                    }
+                }
+            }
+            None => None,
+        };
 
-        // A per-connection publish rate limiter, present only when the broker is
-        // configured with a default rate limit. Owned here and never shared, so
-        // the single-threaded poll-based driving in `handle_publish` is sound.
-        let mut rate_limiter = self
-            .config
-            .default_rate_limit
-            .as_ref()
-            .map(crate::rate_limit::PublishRateLimiter::new);
+        let auth_acknowledged = authenticated.is_some();
+        let principal = authenticated.unwrap_or_else(Principal::anonymous);
+        if auth_acknowledged {
+            let _ = out_tx
+                .send(Frame::AuthOk {
+                    principal_id: principal.id().to_string(),
+                })
+                .await;
+        }
+
+        let mut state = ConnState {
+            principal,
+            auth_acknowledged,
+            subscriptions: HashMap::new(),
+            rate_limiter: self
+                .ctx
+                .config
+                .default_rate_limit
+                .as_ref()
+                .map(PublishRateLimiter::new),
+        };
 
         let result = self
-            .command_loop(
-                &mut reader,
-                &out_tx,
-                &deliveries,
-                &mut subscriptions,
-                &mut rate_limiter,
-            )
+            .command_loop(&mut reader, &out_tx, &deliveries, &mut state)
             .await;
 
         // Tear down: stop each subscription's tasks, then end the control writer.
-        for (_, sub) in subscriptions.drain() {
-            sub.shutdown(&self.registry);
+        for (_, sub) in state.subscriptions.drain() {
+            sub.shutdown(&self.ctx.registry);
         }
+        self.finish(out_tx, deliveries, writer).await;
+        result
+    }
+
+    /// Ends the control writer — letting it flush anything queued, bounded by
+    /// [`WRITER_DRAIN_TIMEOUT`] — and stops every task this connection spawned.
+    async fn finish(
+        &self,
+        out_tx: mpsc::Sender<Frame>,
+        deliveries: DeliveryOpener,
+        mut writer: tokio::task::JoinHandle<()>,
+    ) {
         drop(out_tx);
         drop(deliveries);
-        // Awaiting the writer flushes buffered control frames. A writer stuck on
-        // a peer that stopped reading is abandoned after a bound.
-        let mut writer = writer;
         if tokio::time::timeout(WRITER_DRAIN_TIMEOUT, &mut writer)
             .await
             .is_err()
         {
             writer.abort();
         }
-        // Stop anything this connection spawned that is still running (replay
-        // tasks in particular).
         self.cancel.cancel();
+    }
 
-        result
+    /// Waits for the connection's first frame, which must be `AUTH`, and asks
+    /// the authenticator to verify it — all before `deadline`.
+    async fn authenticate(
+        &self,
+        authenticator: &dyn Authenticator,
+        reader: &mut ControlReader,
+        info: &ConnectionInfo,
+        deadline: tokio::time::Instant,
+    ) -> AuthOutcome {
+        let max_token = u32::try_from(self.ctx.config.max_auth_token_bytes).unwrap_or(u32::MAX);
+        let first = tokio::select! {
+            read = tokio::time::timeout_at(deadline, reader.read_frame(max_token)) => read,
+            _ = self.cancel.cancelled() => return AuthOutcome::Gone,
+        };
+        let token = match first {
+            Err(_elapsed) => return reject("timeout", "authentication timed out".to_string()),
+            Ok(Ok(Frame::Auth { token })) => token,
+            Ok(Ok(other)) => {
+                return reject(
+                    "protocol",
+                    format!(
+                        "authentication required: expected AUTH as the first frame, got {}",
+                        command_name(&other)
+                    ),
+                )
+            }
+            Ok(Err(ProtocolError::UnexpectedEof)) => return AuthOutcome::Gone,
+            Ok(Err(ProtocolError::Io(e))) if is_disconnect(&e) => return AuthOutcome::Gone,
+            Ok(Err(ProtocolError::FrameTooLarge(len, max))) => {
+                return reject(
+                    "protocol",
+                    format!("first frame of {len} bytes exceeds the {max}-byte AUTH limit"),
+                )
+            }
+            Ok(Err(e)) => return reject("protocol", format!("malformed first frame: {e}")),
+        };
+
+        let verdict = tokio::select! {
+            verdict = tokio::time::timeout_at(deadline, authenticator.authenticate(&token, info)) => verdict,
+            _ = self.cancel.cancelled() => return AuthOutcome::Gone,
+        };
+        match verdict {
+            Err(_elapsed) => reject("timeout", "authentication timed out".to_string()),
+            Ok(Err(e)) => reject("rejected", e.reason().to_string()),
+            Ok(Ok(principal)) => {
+                debug!(principal = principal.id(), "authenticated");
+                AuthOutcome::Accepted(principal)
+            }
+        }
     }
 
     /// Reads and dispatches frames until the stream ends or shutdown fires.
@@ -345,8 +510,7 @@ impl ConnectionHandler {
         reader: &mut ControlReader,
         out_tx: &mpsc::Sender<Frame>,
         deliveries: &DeliveryOpener,
-        subscriptions: &mut HashMap<TopicName, Subscription>,
-        rate_limiter: &mut Option<crate::rate_limit::PublishRateLimiter>,
+        state: &mut ConnState,
     ) -> Result<(), ConnError> {
         loop {
             let frame = tokio::select! {
@@ -364,10 +528,7 @@ impl ConnectionHandler {
             };
 
             match frame {
-                Ok(frame) => {
-                    self.handle_frame(frame, out_tx, deliveries, subscriptions, rate_limiter)
-                        .await?
-                }
+                Ok(frame) => self.handle_frame(frame, out_tx, deliveries, state).await?,
                 // The client closing the connection — a clean EOF or a transport
                 // I/O error signalling the connection is gone — is a normal
                 // event, not a protocol violation. Log at debug and exit
@@ -406,15 +567,14 @@ impl ConnectionHandler {
         frame: Frame,
         out_tx: &mpsc::Sender<Frame>,
         deliveries: &DeliveryOpener,
-        subscriptions: &mut HashMap<TopicName, Subscription>,
-        rate_limiter: &mut Option<crate::rate_limit::PublishRateLimiter>,
+        state: &mut ConnState,
     ) -> Result<(), ConnError> {
         let span = info_span!(
             "connection::handle_command",
             command = command_name(&frame),
             topic = frame_topic(&frame),
         );
-        self.dispatch_frame(frame, out_tx, deliveries, subscriptions, rate_limiter)
+        self.dispatch_frame(frame, out_tx, deliveries, state)
             .instrument(span)
             .await
     }
@@ -426,12 +586,11 @@ impl ConnectionHandler {
         frame: Frame,
         out_tx: &mpsc::Sender<Frame>,
         deliveries: &DeliveryOpener,
-        subscriptions: &mut HashMap<TopicName, Subscription>,
-        rate_limiter: &mut Option<crate::rate_limit::PublishRateLimiter>,
+        state: &mut ConnState,
     ) -> Result<(), ConnError> {
         match frame {
             Frame::Subscribe { topic } => {
-                self.handle_subscribe(topic, out_tx, deliveries, subscriptions)
+                self.handle_subscribe(topic, out_tx, deliveries, &mut state.subscriptions)
                     .await?;
             }
             Frame::Publish {
@@ -440,14 +599,21 @@ impl ConnectionHandler {
                 priority,
                 payload,
             } => {
-                self.handle_publish(topic, content_type, priority, payload, out_tx, rate_limiter)
-                    .await?;
+                self.handle_publish(
+                    topic,
+                    content_type,
+                    priority,
+                    payload,
+                    out_tx,
+                    &mut state.rate_limiter,
+                )
+                .await?;
             }
             Frame::Ack { msg_id } => {
-                self.handle_ack(msg_id, subscriptions);
+                self.handle_ack(msg_id, &state.subscriptions);
             }
             Frame::Replay { topic, from } => {
-                self.handle_replay(topic, from, out_tx, subscriptions)
+                self.handle_replay(topic, from, out_tx, &state.subscriptions)
                     .await?;
             }
             // An application-level keepalive: reply with a PONG on the control
@@ -470,13 +636,27 @@ impl ConnectionHandler {
                     })
                     .await;
             }
+            // Without an authenticator a client may still send AUTH (for
+            // example one configured with a token for another deployment):
+            // acknowledge it once with the anonymous principal so its connect
+            // completes. Any further AUTH is a protocol error; the principal
+            // is fixed for the connection's lifetime.
             Frame::Auth { .. } => {
-                let _ = out_tx
-                    .send(Frame::Error {
-                        code: ErrorCode::MalformedFrame,
-                        message: "AUTH is not supported by this broker".to_string(),
-                    })
-                    .await;
+                if self.ctx.authenticator.is_none() && !state.auth_acknowledged {
+                    state.auth_acknowledged = true;
+                    let _ = out_tx
+                        .send(Frame::AuthOk {
+                            principal_id: state.principal.id().to_string(),
+                        })
+                        .await;
+                } else {
+                    let _ = out_tx
+                        .send(Frame::Error {
+                            code: ErrorCode::MalformedFrame,
+                            message: "connection is already authenticated".to_string(),
+                        })
+                        .await;
+                }
             }
         }
         Ok(())
@@ -500,7 +680,7 @@ impl ConnectionHandler {
             return Ok(());
         }
 
-        let subscription = match self.registry.subscribe(&topic).await {
+        let subscription = match self.ctx.registry.subscribe(&topic).await {
             Ok(s) => s,
             Err(e) => {
                 warn!(error = %e, "failed to open subscription");
@@ -555,7 +735,7 @@ impl ConnectionHandler {
         priority: quicmq_core::Priority,
         payload: bytes::Bytes,
         out_tx: &mpsc::Sender<Frame>,
-        rate_limiter: &mut Option<crate::rate_limit::PublishRateLimiter>,
+        rate_limiter: &mut Option<PublishRateLimiter>,
     ) -> Result<(), ConnError> {
         // Rate limit first, before any work: a throttled publish should cost the
         // broker nothing beyond the rejection.
@@ -572,7 +752,7 @@ impl ConnectionHandler {
             }
         }
 
-        if payload.len() > self.config.max_payload_bytes {
+        if payload.len() > self.ctx.config.max_payload_bytes {
             warn!(%topic, len = payload.len(), "rejecting oversized payload");
             let _ = out_tx
                 .send(Frame::Error {
@@ -580,7 +760,7 @@ impl ConnectionHandler {
                     message: format!(
                         "payload of {} bytes exceeds limit of {}",
                         payload.len(),
-                        self.config.max_payload_bytes
+                        self.ctx.config.max_payload_bytes
                     ),
                 })
                 .await;
@@ -588,6 +768,7 @@ impl ConnectionHandler {
         }
 
         match self
+            .ctx
             .registry
             .publish(topic, content_type, priority, payload)
             .await
@@ -620,7 +801,7 @@ impl ConnectionHandler {
     fn handle_ack(&self, msg_id: MessageId, subscriptions: &HashMap<TopicName, Subscription>) {
         debug!(%msg_id, "ack");
         for (topic, sub) in subscriptions.iter() {
-            self.registry.ack(topic, sub.subscriber_id, msg_id);
+            self.ctx.registry.ack(topic, sub.subscriber_id, msg_id);
         }
     }
 
@@ -652,7 +833,7 @@ impl ConnectionHandler {
             return Ok(());
         };
 
-        let reader = match self.registry.open_replay_reader(&topic).await {
+        let reader = match self.ctx.registry.open_replay_reader(&topic).await {
             Ok(Some(reader)) => reader,
             // No WAL yet: nothing has ever been published, so nothing to replay.
             Ok(None) => return Ok(()),
@@ -854,12 +1035,30 @@ async fn replay_task(
 /// second time. Still no permit means the connection is genuinely over budget.
 /// This is the deliberate "yield once, do not busy-spin" behaviour required by
 /// the rate-limit design.
-async fn acquire_publish_permit(limiter: &mut crate::rate_limit::PublishRateLimiter) -> bool {
+async fn acquire_publish_permit(limiter: &mut PublishRateLimiter) -> bool {
     if limiter.try_acquire().await {
         return true;
     }
     tokio::task::yield_now().await;
     limiter.try_acquire().await
+}
+
+/// Records a failed authentication and builds the rejection.
+fn reject(metric_reason: &'static str, client_reason: String) -> AuthOutcome {
+    debug!(reason = %client_reason, "authentication failed");
+    broker_metrics::auth_failed(metric_reason);
+    AuthOutcome::Rejected(client_reason)
+}
+
+/// Closes a QUIC connection with the `AUTHENTICATION_FAILED` code as the
+/// application error code and `reason` (truncated) as the close reason.
+fn close_quic(connection: &quinn::Connection, reason: &str) {
+    let code = quinn::VarInt::from_u32(u32::from(ErrorCode::AuthenticationFailed.as_u16()));
+    let mut end = reason.len().min(MAX_CLOSE_REASON);
+    while end > 0 && !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    connection.close(code, &reason.as_bytes()[..end]);
 }
 
 /// Returns a static name for a frame's command type, for the

@@ -157,3 +157,200 @@ macro_rules! both_transports {
         )+
     };
 }
+
+// ──────────────────────────────────────────────────────────────────────────
+// Raw protocol connections, for driving the broker in ways the real client
+// never would (wrong first frame, silence, duplicate AUTH, ...).
+// ──────────────────────────────────────────────────────────────────────────
+
+use bytes::Bytes;
+use futures::{SinkExt, StreamExt};
+use quicmq_core::codec::{decode_frame_from, encode_frame, read_frame, MAX_FRAME_PAYLOAD};
+use quicmq_core::Frame;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+type RawWs = tokio_tungstenite::WebSocketStream<
+    tokio_util::either::Either<
+        tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+        tokio::net::TcpStream,
+    >,
+>;
+
+/// A connection that speaks raw frames over either transport.
+pub enum RawConn {
+    Quic {
+        connection: quinn::Connection,
+        send: quinn::SendStream,
+        recv: quinn::RecvStream,
+    },
+    WebSocket(Box<RawWs>),
+}
+
+impl RawConn {
+    /// Opens a raw connection to `broker` over `wire`. For QUIC the control
+    /// stream is opened locally but is invisible to the broker until the
+    /// first bytes are written.
+    pub async fn connect(broker: &TestBroker, wire: Wire) -> Self {
+        match wire {
+            Wire::Quic => {
+                let connection = raw_quic_endpoint()
+                    .connect(broker.quic_addr, "localhost")
+                    .expect("connect starts")
+                    .await
+                    .expect("quic handshake");
+                let (send, recv) = connection.open_bi().await.expect("open control stream");
+                RawConn::Quic {
+                    connection,
+                    send,
+                    recv,
+                }
+            }
+            Wire::WebSocket => {
+                let mut crypto = rustls::ClientConfig::builder()
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(AcceptAny))
+                    .with_no_client_auth();
+                crypto.alpn_protocols = vec![b"http/1.1".to_vec()];
+                let connector = tokio_rustls::TlsConnector::from(Arc::new(crypto));
+                let tcp = tokio::net::TcpStream::connect(broker.ws_addr)
+                    .await
+                    .expect("tcp connect");
+                let name =
+                    rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+                let tls = connector.connect(name, tcp).await.expect("tls handshake");
+                let (ws, _) = tokio_tungstenite::client_async(
+                    format!("wss://localhost:{}/", broker.ws_addr.port()),
+                    tokio_util::either::Either::Left(tls),
+                )
+                .await
+                .expect("ws handshake");
+                RawConn::WebSocket(Box::new(ws))
+            }
+        }
+    }
+
+    /// Sends one frame.
+    pub async fn send(&mut self, frame: &Frame) {
+        self.send_bytes(encode_frame(frame)).await;
+    }
+
+    /// Sends raw bytes: on QUIC appended to the control stream, on WebSocket
+    /// as one binary message.
+    pub async fn send_bytes(&mut self, bytes: Bytes) {
+        match self {
+            RawConn::Quic { send, .. } => send.write_all(&bytes).await.expect("write"),
+            RawConn::WebSocket(ws) => ws
+                .send(WsMessage::Binary(bytes))
+                .await
+                .expect("send message"),
+        }
+    }
+
+    /// Returns the next control frame from the broker, or `None` once the
+    /// connection has ended. Fails the test if nothing happens for 5 seconds.
+    pub async fn next_frame(&mut self) -> Option<Frame> {
+        tokio::time::timeout(Duration::from_secs(5), self.next_frame_inner())
+            .await
+            .expect("broker responds before the deadline")
+    }
+
+    async fn next_frame_inner(&mut self) -> Option<Frame> {
+        match self {
+            RawConn::Quic { recv, .. } => read_frame(recv).await.ok(),
+            RawConn::WebSocket(ws) => loop {
+                match ws.next().await {
+                    Some(Ok(WsMessage::Binary(mut data))) => {
+                        return decode_frame_from(&mut data, MAX_FRAME_PAYLOAD).ok()
+                    }
+                    Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => continue,
+                    _ => return None,
+                }
+            },
+        }
+    }
+
+    /// Waits until the broker has closed the connection, skipping any frames.
+    /// Fails the test if it is still open after 5 seconds.
+    pub async fn expect_closed(&mut self) {
+        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+            match self {
+                RawConn::Quic { connection, .. } => {
+                    connection.closed().await;
+                }
+                RawConn::WebSocket(_) => while self.next_frame_inner().await.is_some() {},
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "broker must close the connection");
+    }
+
+    /// For QUIC, the application close code the broker closed with, if any.
+    pub fn quic_close_code(&self) -> Option<u64> {
+        match self {
+            RawConn::Quic { connection, .. } => match connection.close_reason() {
+                Some(quinn::ConnectionError::ApplicationClosed(close)) => {
+                    Some(close.error_code.into_inner())
+                }
+                _ => None,
+            },
+            RawConn::WebSocket(_) => None,
+        }
+    }
+}
+
+/// Builds a quinn client endpoint that accepts any server certificate.
+pub fn raw_quic_endpoint() -> quinn::Endpoint {
+    use quinn::crypto::rustls::QuicClientConfig;
+
+    let mut crypto = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAny))
+        .with_no_client_auth();
+    crypto.alpn_protocols = vec![b"quicmq/1".to_vec()];
+    let quic = QuicClientConfig::try_from(crypto).expect("quic crypto");
+    let bind: SocketAddr = "0.0.0.0:0".parse().expect("bind addr");
+    let mut endpoint = quinn::Endpoint::client(bind).expect("client endpoint");
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+    endpoint
+}
+
+/// A certificate verifier that accepts anything (test-only).
+#[derive(Debug)]
+pub struct AcceptAny;
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAny {
+    fn verify_server_cert(
+        &self,
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        vec![
+            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            rustls::SignatureScheme::ED25519,
+            rustls::SignatureScheme::RSA_PKCS1_SHA256,
+            rustls::SignatureScheme::RSA_PSS_SHA256,
+        ]
+    }
+}

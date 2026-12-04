@@ -1360,6 +1360,7 @@ name = "quicmq-broker"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "bytes",
  "clap",

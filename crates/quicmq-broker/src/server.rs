@@ -10,8 +10,9 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
 
+use crate::auth::Authenticator;
 use crate::config::{BrokerConfig, WebSocketTls};
-use crate::connection::ConnectionHandler;
+use crate::connection::{BrokerContext, ConnectionHandler};
 use crate::error::BrokerError;
 use crate::registry::Registry;
 use crate::tls;
@@ -34,6 +35,9 @@ pub struct Broker {
     cancel: CancellationToken,
     /// Every connection handler task, so shutdown can wait for them.
     tracker: TaskTracker,
+    /// Verifies each connection's token; `None` admits every connection as
+    /// the anonymous principal.
+    authenticator: Option<Arc<dyn Authenticator>>,
 }
 
 impl Broker {
@@ -105,7 +109,19 @@ impl Broker {
             config: Arc::new(config),
             cancel,
             tracker: TaskTracker::new(),
+            authenticator: None,
         })
+    }
+
+    /// Requires every connection to authenticate with `authenticator`.
+    ///
+    /// Once set, the first frame on each connection (QUIC or WebSocket) must
+    /// be `AUTH` and be accepted within [`BrokerConfig::auth_timeout`];
+    /// otherwise the client receives an `AUTHENTICATION_FAILED` error and the
+    /// connection is closed. Call before [`run`](Self::run).
+    pub fn with_authenticator(mut self, authenticator: Arc<dyn Authenticator>) -> Self {
+        self.authenticator = Some(authenticator);
+        self
     }
 
     /// Returns the address the endpoint is actually bound to.
@@ -166,8 +182,15 @@ impl Broker {
         let local = self.local_addr()?;
         info!(%local, "broker listening");
 
+        // Everything a connection handler needs, fixed from here on.
+        let ctx = Arc::new(BrokerContext {
+            registry: Arc::clone(&self.registry),
+            config: Arc::clone(&self.config),
+            authenticator: self.authenticator.clone(),
+        });
+
         let websocket_task = match self.websocket.take() {
-            Some(ws) => Some(self.spawn_websocket_listener(ws)?),
+            Some(ws) => Some(self.spawn_websocket_listener(ws, Arc::clone(&ctx))?),
             None => None,
         };
 
@@ -196,7 +219,7 @@ impl Broker {
             tokio::select! {
                 incoming = self.endpoint.accept() => {
                     match incoming {
-                        Some(incoming) => self.spawn_connection(incoming),
+                        Some(incoming) => self.spawn_connection(incoming, Arc::clone(&ctx)),
                         // `None` means the endpoint was closed.
                         None => break,
                     }
@@ -241,9 +264,7 @@ impl Broker {
     }
 
     /// Spawns a task that completes the handshake and serves one connection.
-    fn spawn_connection(&self, incoming: quinn::Incoming) {
-        let registry = Arc::clone(&self.registry);
-        let config = Arc::clone(&self.config);
+    fn spawn_connection(&self, incoming: quinn::Incoming, ctx: Arc<BrokerContext>) {
         let cancel = self.cancel.child_token();
 
         // Each connection is independent and self-contained. Its lifetime is
@@ -257,7 +278,7 @@ impl Broker {
                     return;
                 }
             };
-            ConnectionHandler::new(registry, config, cancel)
+            ConnectionHandler::new(ctx, cancel)
                 .run_quic(connection)
                 .await;
         });
@@ -267,6 +288,7 @@ impl Broker {
     fn spawn_websocket_listener(
         &self,
         ws: WsListener,
+        ctx: Arc<BrokerContext>,
     ) -> Result<tokio::task::JoinHandle<()>, BrokerError> {
         let addr = ws
             .listener
@@ -281,8 +303,6 @@ impl Broker {
         };
         info!(%addr, scheme, "websocket listener started");
 
-        let registry = Arc::clone(&self.registry);
-        let config = Arc::clone(&self.config);
         let cancel = self.cancel.clone();
         let WsListener {
             listener,
@@ -294,12 +314,12 @@ impl Broker {
             self.tracker.clone(),
             cancel.clone(),
             move |stream, peer| {
-                ConnectionHandler::new(
-                    Arc::clone(&registry),
-                    Arc::clone(&config),
-                    cancel.child_token(),
+                ConnectionHandler::new(Arc::clone(&ctx), cancel.child_token()).run_websocket(
+                    stream,
+                    peer,
+                    ws_config.clone(),
+                    acceptor.clone(),
                 )
-                .run_websocket(stream, peer, ws_config.clone(), acceptor.clone())
             },
         )))
     }

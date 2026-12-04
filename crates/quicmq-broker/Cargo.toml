@@ -66,6 +66,7 @@ metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 axum = { workspace = true }
 tower = { workspace = true }
+async-trait = { workspace = true }
 
 [dev-dependencies]
 quicmq-client = { workspace = true }

@@ -20,6 +20,7 @@
 //! | `publish_duration_seconds` | histogram | `topic` |
 //! | `wal_append_duration_seconds` | histogram | — |
 //! | `wal_segment_count` | gauge | — |
+//! | `auth_failures_total` | counter | `reason` (`timeout`, `protocol`, `rejected`) |
 //!
 //! `wal_append_duration_seconds` and `wal_segment_count` are emitted by the
 //! `quicmq-wal` crate; the rest are emitted here.
@@ -70,6 +71,13 @@ pub fn message_expired(topic: &str) {
 pub fn observe_publish_duration(topic: &str, started: Instant) {
     metrics::histogram!("publish_duration_seconds", "topic" => topic.to_owned())
         .record(started.elapsed().as_secs_f64());
+}
+
+/// Records a failed connection authentication. `reason` is one of `timeout`,
+/// `protocol` (the first frame was not a well-formed `AUTH`) or `rejected`
+/// (the authenticator refused the token).
+pub fn auth_failed(reason: &'static str) {
+    metrics::counter!("auth_failures_total", "reason" => reason).increment(1);
 }
 
 /// Increments the active-connections gauge as a connection begins serving.
@@ -129,6 +137,10 @@ fn describe_metrics() {
         "Total messages that expired before delivery, by topic"
     );
     describe_gauge!("active_connections", "Currently active client connections");
+    describe_counter!(
+        "auth_failures_total",
+        "Connections that failed authentication, by reason"
+    );
     describe_gauge!(
         "active_subscriptions",
         "Currently active subscriptions, by topic"

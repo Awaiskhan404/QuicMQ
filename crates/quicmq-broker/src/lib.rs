@@ -7,6 +7,7 @@
 //! [`tokio::sync::broadcast`] channel so a publish fans out to all subscribers
 //! without per-subscriber bookkeeping in the hot path.
 
+mod auth;
 mod config;
 mod connection;
 mod error;
@@ -18,7 +19,12 @@ mod tls;
 mod transport;
 mod websocket;
 
+pub use auth::{AuthError, Authenticator, ConnectionInfo, Principal, PrincipalKind};
 pub use config::{BrokerConfig, CertificateConfig, RateLimitConfig, WebSocketConfig, WebSocketTls};
+
+/// Re-exported so embedders can implement the broker's async traits
+/// ([`Authenticator`]) without depending on `async-trait` themselves.
+pub use async_trait::async_trait;
 pub use error::BrokerError;
 pub use server::Broker;
 pub use transport::TransportKind;

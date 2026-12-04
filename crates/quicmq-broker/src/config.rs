@@ -51,6 +51,13 @@ pub struct RateLimitConfig {
     pub per_duration: Duration,
 }
 
+/// The default time a connection has to authenticate when the broker has an
+/// authenticator: from accept to a verified `AUTH` frame.
+pub const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The default maximum size of an `AUTH` token, in bytes.
+pub const DEFAULT_MAX_AUTH_TOKEN_BYTES: usize = 16 * 1024;
+
 /// The default WebSocket opening-handshake timeout (TCP accept to upgraded).
 pub const DEFAULT_WEBSOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -162,6 +169,14 @@ pub struct BrokerConfig {
     pub priority_channel_capacity: usize,
     /// The optional WebSocket listener. `None` (the default) serves QUIC only.
     pub websocket: Option<WebSocketConfig>,
+    /// When the broker has an authenticator, how long a new connection has to
+    /// open its control channel, send `AUTH`, and be verified. Ignored without
+    /// an authenticator.
+    pub auth_timeout: Duration,
+    /// The largest `AUTH` token accepted, in bytes. Checked before the token
+    /// is buffered, so an unauthenticated peer cannot make the broker allocate
+    /// more than this.
+    pub max_auth_token_bytes: usize,
 }
 
 impl BrokerConfig {
@@ -181,6 +196,8 @@ impl BrokerConfig {
             batch: None,
             priority_channel_capacity: DEFAULT_PRIORITY_CHANNEL_CAPACITY,
             websocket: None,
+            auth_timeout: DEFAULT_AUTH_TIMEOUT,
+            max_auth_token_bytes: DEFAULT_MAX_AUTH_TOKEN_BYTES,
         }
     }
 }
