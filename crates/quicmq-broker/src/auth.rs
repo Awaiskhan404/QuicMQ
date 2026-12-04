@@ -1,17 +1,4 @@
-//! Connection authentication: turning a client's token into a [`Principal`].
-//!
-//! When a broker is given an [`Authenticator`] (see
-//! [`Broker::with_authenticator`](crate::Broker::with_authenticator)), the first
-//! frame on every connection must be `AUTH`, carrying an opaque token, and it
-//! must arrive within [`BrokerConfig::auth_timeout`](crate::BrokerConfig). The
-//! broker passes the token to the authenticator; on success the connection is
-//! bound to the returned principal for its whole lifetime and the broker
-//! replies `AUTH_OK`. Anything else — a different first frame, a rejected
-//! token, a timeout — earns an `ERROR` with code `AUTHENTICATION_FAILED`, after
-//! which the broker closes the connection.
-//!
-//! Without an authenticator every connection is bound to
-//! [`Principal::anonymous`] and no `AUTH` frame is required.
+//! Connection authentication: turning a client token into a `Principal`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -178,6 +165,19 @@ impl AuthError {
 }
 
 /// Verifies a connection's token and decides who the connection is.
+///
+/// When a broker is given an [`Authenticator`] (see
+/// [`Broker::with_authenticator`](crate::Broker::with_authenticator)), the first
+/// frame on every connection must be `AUTH`, carrying an opaque token, and it
+/// must arrive within [`BrokerConfig::auth_timeout`](crate::BrokerConfig). The
+/// broker passes the token to the authenticator; on success the connection is
+/// bound to the returned principal for its whole lifetime and the broker
+/// replies `AUTH_OK`. Anything else — a different first frame, a rejected
+/// token, a timeout — earns an `ERROR` with code `AUTHENTICATION_FAILED`, after
+/// which the broker closes the connection.
+///
+/// Without an authenticator every connection is bound to
+/// [`Principal::anonymous`] and no `AUTH` frame is required.
 ///
 /// Called once per connection, with the payload of its `AUTH` frame. The
 /// broker bounds the call by

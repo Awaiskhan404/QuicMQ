@@ -1,48 +1,4 @@
-//! In-process access to a broker, for applications that embed it.
-//!
-//! A [`BrokerHandle`] publishes into and subscribes to the broker's topics
-//! directly, with no network connection. Obtain one from
-//! [`Broker::handle`](crate::Broker::handle) — before or after
-//! [`Broker::run`](crate::Broker::run) starts — and clone it freely.
-//!
-//! In-process calls are **trusted**: they skip authentication, the
-//! [`Hooks`](crate::Hooks), and the per-connection rate limit. They honour
-//! everything that is a property of the topic rather than of a client: the
-//! delivery class (durable topics are logged before delivery; ephemeral ones
-//! are not), the payload size limit, priority ordering, and fan-out to network
-//! and in-process subscribers alike.
-//!
-//! Because a handle can exist before the broker runs, hooks can hold one —
-//! for example to publish to a principal's topic from
-//! [`Hooks::on_connect`](crate::Hooks::on_connect):
-//!
-//! ```no_run
-//! # async fn run() -> Result<(), quicmq_broker::BrokerError> {
-//! use std::sync::Arc;
-//!
-//! use bytes::Bytes;
-//! use quicmq_broker::{async_trait, Broker, BrokerConfig, BrokerHandle, ConnectionInfo, Hooks, Principal};
-//! use quicmq_core::TopicName;
-//!
-//! struct Greeter {
-//!     broker: BrokerHandle,
-//! }
-//!
-//! #[async_trait]
-//! impl Hooks for Greeter {
-//!     async fn on_connect(&self, principal: &Principal, _connection: &ConnectionInfo) {
-//!         if let Ok(topic) = TopicName::new(format!("inbox.{}", principal.id())) {
-//!             let _ = self.broker.publish(topic, Bytes::from_static(b"welcome")).await;
-//!         }
-//!     }
-//! }
-//!
-//! let broker = Broker::bind(BrokerConfig::new("127.0.0.1:4242".parse().unwrap())).await?;
-//! let handle = broker.handle();
-//! let broker = broker.with_hooks(Arc::new(Greeter { broker: handle.clone() }));
-//! broker.run().await
-//! # }
-//! ```
+//! In-process access to a broker for embedding applications.
 
 use std::sync::Arc;
 
@@ -56,8 +12,52 @@ use crate::delivery::DeliveryClass;
 use crate::error::BrokerError;
 use crate::registry::{Registry, SubscriberId, SubscriberReceiver};
 
-/// A cloneable, in-process handle to a [`Broker`](crate::Broker). See the
-/// [module documentation](self).
+/// In-process access to a broker, for applications that embed it.
+///
+/// A [`BrokerHandle`] publishes into and subscribes to the broker's topics
+/// directly, with no network connection. Obtain one from
+/// [`Broker::handle`](crate::Broker::handle) — before or after
+/// [`Broker::run`](crate::Broker::run) starts — and clone it freely.
+///
+/// In-process calls are **trusted**: they skip authentication, the
+/// [`Hooks`](crate::Hooks), and the per-connection rate limit. They honour
+/// everything that is a property of the topic rather than of a client: the
+/// delivery class (durable topics are logged before delivery; ephemeral ones
+/// are not), the payload size limit, priority ordering, and fan-out to network
+/// and in-process subscribers alike.
+///
+/// Because a handle can exist before the broker runs, hooks can hold one —
+/// for example to publish to a principal's topic from
+/// [`Hooks::on_connect`](crate::Hooks::on_connect):
+///
+/// ```no_run
+/// # async fn run() -> Result<(), quicmq_broker::BrokerError> {
+/// use std::sync::Arc;
+///
+/// use bytes::Bytes;
+/// use quicmq_broker::{async_trait, Broker, BrokerConfig, BrokerHandle, ConnectionInfo, Hooks, Principal};
+/// use quicmq_core::TopicName;
+///
+/// struct Greeter {
+///     broker: BrokerHandle,
+/// }
+///
+/// #[async_trait]
+/// impl Hooks for Greeter {
+///     async fn on_connect(&self, principal: &Principal, _connection: &ConnectionInfo) {
+///         if let Ok(topic) = TopicName::new(format!("inbox.{}", principal.id())) {
+///             let _ = self.broker.publish(topic, Bytes::from_static(b"welcome")).await;
+///         }
+///     }
+/// }
+///
+/// let addr = "127.0.0.1:4242".parse().expect("valid address");
+/// let broker = Broker::bind(BrokerConfig::new(addr)).await?;
+/// let handle = broker.handle();
+/// let broker = broker.with_hooks(Arc::new(Greeter { broker: handle.clone() }));
+/// broker.run().await
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct BrokerHandle {
     registry: Arc<Registry>,

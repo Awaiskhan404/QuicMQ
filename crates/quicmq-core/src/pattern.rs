@@ -65,8 +65,8 @@ enum Segment {
 /// use quicmq_core::{TopicName, TopicPattern};
 ///
 /// let pattern = TopicPattern::new("sensors.*.temp").expect("valid pattern");
-/// assert!(pattern.matches(&TopicName::new("sensors.kitchen.temp").unwrap()));
-/// assert!(!pattern.matches(&TopicName::new("sensors.temp").unwrap()));
+/// assert!(pattern.matches(&TopicName::new("sensors.kitchen.temp").expect("topic")));
+/// assert!(!pattern.matches(&TopicName::new("sensors.temp").expect("topic")));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TopicPattern {

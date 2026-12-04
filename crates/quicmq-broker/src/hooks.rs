@@ -1,28 +1,4 @@
-//! Embedder hooks: connection lifecycle callbacks and per-topic authorization.
-//!
-//! Install an implementation with
-//! [`Broker::with_hooks`](crate::Broker::with_hooks). The broker calls it for
-//! every network connection, on both transports:
-//!
-//! - [`Hooks::on_connect`] once the connection is bound to its principal
-//!   (after authentication, if configured), before the client is told it is
-//!   connected and before any of its commands are processed;
-//! - [`Hooks::authorize_subscribe`] for every `SUBSCRIBE` **and** every
-//!   `REPLAY` (replay reads the same data a subscription would);
-//! - [`Hooks::authorize_publish`] for every `PUBLISH` that passed the rate
-//!   limit and size checks;
-//! - [`Hooks::on_disconnect`] exactly once for every connection that received
-//!   `on_connect`, however the connection ends — client close, network loss,
-//!   idle timeout, or broker shutdown.
-//!
-//! A denial sends the client an `ERROR` with code `NOT_AUTHORIZED` and leaves
-//! the connection open. In-process operations through a
-//! [`BrokerHandle`](crate::BrokerHandle) are trusted and never consult hooks;
-//! a hook may itself hold a handle (see [`Broker::handle`](crate::Broker::handle)).
-//!
-//! Hooks run inline on the connection's command loop, so a slow hook delays
-//! that connection (and only that connection). Keep them fast, or hand slow
-//! work to a task of your own.
+//! Embedder hooks: connection lifecycle callbacks and topic authorization.
 
 use async_trait::async_trait;
 use quicmq_core::TopicName;
@@ -54,6 +30,30 @@ impl Denied {
 }
 
 /// Lifecycle and authorization callbacks for network connections.
+///
+/// Install an implementation with
+/// [`Broker::with_hooks`](crate::Broker::with_hooks). The broker calls it for
+/// every network connection, on both transports:
+///
+/// - [`Hooks::on_connect`] once the connection is bound to its principal
+///   (after authentication, if configured), before the client is told it is
+///   connected and before any of its commands are processed;
+/// - [`Hooks::authorize_subscribe`] for every `SUBSCRIBE` **and** every
+///   `REPLAY` (replay reads the same data a subscription would);
+/// - [`Hooks::authorize_publish`] for every `PUBLISH` that passed the rate
+///   limit and size checks;
+/// - [`Hooks::on_disconnect`] exactly once for every connection that received
+///   `on_connect`, however the connection ends — client close, network loss,
+///   idle timeout, or broker shutdown.
+///
+/// A denial sends the client an `ERROR` with code `NOT_AUTHORIZED` and leaves
+/// the connection open. In-process operations through a
+/// [`BrokerHandle`](crate::BrokerHandle) are trusted and never consult hooks;
+/// a hook may itself hold a handle (see [`Broker::handle`](crate::Broker::handle)).
+///
+/// Hooks run inline on the connection's command loop, so a slow hook delays
+/// that connection (and only that connection). Keep them fast, or hand slow
+/// work to a task of your own.
 ///
 /// Every method has a default — allow everything, do nothing — so implement
 /// only what you need, with [`async_trait`](crate::async_trait):

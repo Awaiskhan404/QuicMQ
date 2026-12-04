@@ -1,35 +1,34 @@
-//! Per-topic delivery classes: durable (logged, replayable) or ephemeral
-//! (memory only, latest-wins under pressure).
-//!
-//! Every topic has exactly one [`DeliveryClass`], resolved when the broker
-//! first sees the topic (its first subscribe or publish) and fixed for the
-//! rest of the process's life:
-//!
-//! - [`DeliveryClass::Durable`] — the default and the broker's original
-//!   behaviour. Each message is appended to the topic's write-ahead log before
-//!   it is delivered, survives restarts, and can be re-read with `REPLAY`. A
-//!   subscriber whose queue is full misses new messages and recovers them with
-//!   `REPLAY`.
-//! - [`DeliveryClass::Ephemeral`] — for high-rate, short-lived state where
-//!   only the latest values matter. Messages are never written to the WAL and
-//!   `REPLAY` is refused with `REPLAY_UNAVAILABLE`. Each subscriber has a
-//!   bounded in-memory queue per priority level; when it is full the *oldest*
-//!   queued message is dropped to make room, so a slow consumer never blocks
-//!   the publisher or other subscribers and always catches up to fresh data.
-//!   Drops are counted in `messages_dropped_total{class="ephemeral"}`.
-//!
-//! The class comes from a [`DeliveryClassResolver`]. The broker uses
-//! [`BrokerConfig::delivery_classes`](crate::BrokerConfig) — ordered
-//! [`DeliveryClassRules`] — unless an embedder installs its own resolver with
-//! [`Broker::with_delivery_class_resolver`](crate::Broker::with_delivery_class_resolver).
+//! Per-topic delivery classes and how they are resolved.
 
 use std::fmt;
 use std::str::FromStr;
 
 use quicmq_core::{TopicName, TopicPattern};
 
-/// How the broker stores and delivers a topic's messages. See the
-/// [module documentation](self).
+/// Per-topic delivery classes: durable (logged, replayable) or ephemeral
+/// (memory only, latest-wins under pressure).
+///
+/// Every topic has exactly one [`DeliveryClass`], resolved when the broker
+/// first sees the topic (its first subscribe or publish) and fixed for the
+/// rest of the process's life:
+///
+/// - [`DeliveryClass::Durable`] — the default and the broker's original
+///   behaviour. Each message is appended to the topic's write-ahead log before
+///   it is delivered, survives restarts, and can be re-read with `REPLAY`. A
+///   subscriber whose queue is full misses new messages and recovers them with
+///   `REPLAY`.
+/// - [`DeliveryClass::Ephemeral`] — for high-rate, short-lived state where
+///   only the latest values matter. Messages are never written to the WAL and
+///   `REPLAY` is refused with `REPLAY_UNAVAILABLE`. Each subscriber has a
+///   bounded in-memory queue per priority level; when it is full the *oldest*
+///   queued message is dropped to make room, so a slow consumer never blocks
+///   the publisher or other subscribers and always catches up to fresh data.
+///   Drops are counted in `messages_dropped_total{class="ephemeral"}`.
+///
+/// The class comes from a [`DeliveryClassResolver`]. The broker uses
+/// [`BrokerConfig::delivery_classes`](crate::BrokerConfig) — ordered
+/// [`DeliveryClassRules`] — unless an embedder installs its own resolver with
+/// [`Broker::with_delivery_class_resolver`](crate::Broker::with_delivery_class_resolver).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DeliveryClass {
     /// Written to the WAL before delivery; replayable; survives restarts.
@@ -97,11 +96,11 @@ pub trait DeliveryClassResolver: Send + Sync + 'static {
 /// use quicmq_core::TopicName;
 ///
 /// let rules = DeliveryClassRules::new(DeliveryClass::Durable)
-///     .with_rule("sensors.*.live".parse().unwrap(), DeliveryClass::Ephemeral)
-///     .with_rule("presence.*".parse().unwrap(), DeliveryClass::Ephemeral);
+///     .with_rule("sensors.*.live".parse().expect("pattern"), DeliveryClass::Ephemeral)
+///     .with_rule("presence.*".parse().expect("pattern"), DeliveryClass::Ephemeral);
 ///
-/// let live = TopicName::new("sensors.kitchen.live").unwrap();
-/// let orders = TopicName::new("orders").unwrap();
+/// let live = TopicName::new("sensors.kitchen.live").expect("topic");
+/// let orders = TopicName::new("orders").expect("topic");
 /// assert_eq!(rules.resolve(&live), DeliveryClass::Ephemeral);
 /// assert_eq!(rules.resolve(&orders), DeliveryClass::Durable);
 /// ```

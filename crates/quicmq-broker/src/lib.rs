@@ -1,11 +1,20 @@
 #![deny(clippy::all)]
 //! QUIC pub/sub broker for quicmq.
 //!
-//! The [`Broker`] listens on a QUIC endpoint, accepts connections, and routes
+//! The [`Broker`] listens on a QUIC endpoint (and optionally a WebSocket
+//! listener carrying the same frame protocol), accepts connections, and routes
 //! `PUBLISH` frames to every subscriber of the matching topic. Each connection
-//! is handled in its own task by a [`ConnectionHandler`]; each topic owns a
-//! [`tokio::sync::broadcast`] channel so a publish fans out to all subscribers
-//! without per-subscriber bookkeeping in the hot path.
+//! is handled in its own task; each subscriber has bounded per-priority queues,
+//! so a publish fans out without ever waiting on a slow consumer.
+//!
+//! Embedders extend it without forking:
+//!
+//! - [`Authenticator`] — verify a token on connect and bind a [`Principal`];
+//! - [`Hooks`] — connection lifecycle callbacks and per-topic authorization;
+//! - [`DeliveryClassResolver`] / [`DeliveryClassRules`] — choose which topics
+//!   are durable (logged, replayable) and which ephemeral (memory only);
+//! - [`BrokerHandle`] — publish and subscribe in-process, with no network
+//!   connection.
 
 mod auth;
 mod config;
