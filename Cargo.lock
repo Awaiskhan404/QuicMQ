@@ -1410,6 +1410,7 @@ name = "quicmq-client"
 version = "0.2.0"
 dependencies = [
  "bytes",
+ "futures-util",
  "quicmq-core",
  "quinn",
  "rustls",
@@ -1418,6 +1419,8 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
  "tracing",
 ]
 

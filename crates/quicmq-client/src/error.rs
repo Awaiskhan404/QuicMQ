@@ -21,6 +21,14 @@ pub enum ClientError {
     #[error("connection error: {0}")]
     Connection(#[from] quinn::ConnectionError),
 
+    /// The WebSocket handshake or connection failed.
+    #[error("websocket error: {0}")]
+    WebSocket(String),
+
+    /// The operation did not complete within its configured timeout.
+    #[error("timed out: {0}")]
+    Timeout(&'static str),
+
     /// Opening or accepting a stream failed.
     #[error("stream error: {0}")]
     Stream(String),

@@ -19,11 +19,24 @@
 //! client answers any application-level `PING` from the broker with a `PONG`.
 //! A proactive client-side `PING` timer is not needed for this and is Phase 3
 //! scope.
+//!
+//! ## Transports
+//!
+//! The same API runs over QUIC (the default) or WebSocket, selected with
+//! [`ClientConfig::with_transport`]. Over WebSocket every frame shares the one
+//! socket: a single reader task demultiplexes control replies and `DELIVER`s,
+//! and the broker's WebSocket pings keep the connection alive. An application
+//! that cannot reach the broker over QUIC (for example on a network that blocks
+//! UDP) can fall back with [`QuicMQClient::connect_with_fallback`].
 
 mod config;
 mod error;
+mod websocket;
 
-pub use config::ClientConfig;
+pub use config::{
+    ClientConfig, Transport, WebSocketOptions, DEFAULT_CONNECT_TIMEOUT,
+    DEFAULT_WEBSOCKET_IDLE_TIMEOUT,
+};
 pub use error::ClientError;
 
 // Re-export the protocol enums so callers can set content type and priority
@@ -34,6 +47,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use futures_util::StreamExt;
 use quicmq_core::codec::{read_frame, write_frame};
 use quicmq_core::{ContentType, Frame, Message, MessageId, Priority, ProtocolError, TopicName};
 use tokio::sync::{mpsc, Mutex, Notify};
@@ -53,12 +67,21 @@ const OUTBOUND_CAPACITY: usize = 256;
 /// brief insert/lookup, never across an await that matters.
 type Routes = Arc<Mutex<HashMap<TopicName, mpsc::Sender<Message>>>>;
 
+/// The live transport under a client.
+enum Link {
+    /// A QUIC connection; closing it ends every stream and task.
+    Quic(quinn::Connection),
+    /// A WebSocket; notifying `close` makes the writer send a close frame.
+    WebSocket { close: Arc<Notify> },
+}
+
 /// A connected quicmq client.
 ///
-/// Cheaply describes one live QUIC connection. Dropping the client closes the
-/// connection and ends the background reader and writer tasks.
+/// Cheaply describes one live QUIC or WebSocket connection. Dropping the
+/// client closes the connection and ends the background reader and writer
+/// tasks.
 pub struct QuicMQClient {
-    connection: quinn::Connection,
+    link: Link,
     outbound: mpsc::Sender<Frame>,
     routes: Routes,
     /// Receives `ERROR` frames the broker sends. Behind a `Mutex` because
@@ -67,11 +90,45 @@ pub struct QuicMQClient {
     /// Notified by the reader task each time a `PONG` arrives, so [`flush`]
     /// (Self::flush) can await the broker's acknowledgement of a `PING`.
     pong: Arc<Notify>,
-    // Held so the tasks are aborted when the client is dropped.
-    reader: tokio::task::JoinHandle<()>,
+    /// Held so the background tasks are aborted when the client is dropped.
+    /// The writer is kept separately so a WebSocket close can still be sent.
+    tasks: Vec<tokio::task::JoinHandle<()>>,
     writer: tokio::task::JoinHandle<()>,
-    /// Accepts the broker's per-topic delivery streams and reads each one.
-    acceptor: tokio::task::JoinHandle<()>,
+}
+
+/// The shared channels every transport's reader and writer tasks are wired to.
+struct Plumbing {
+    routes: Routes,
+    out_tx: mpsc::Sender<Frame>,
+    out_rx: mpsc::Receiver<Frame>,
+    err_tx: mpsc::Sender<ProtocolErrorReport>,
+    err_rx: mpsc::Receiver<ProtocolErrorReport>,
+    pong: Arc<Notify>,
+}
+
+impl Plumbing {
+    fn new() -> Self {
+        let (out_tx, out_rx) = mpsc::channel::<Frame>(OUTBOUND_CAPACITY);
+        let (err_tx, err_rx) = mpsc::channel::<ProtocolErrorReport>(OUTBOUND_CAPACITY);
+        Self {
+            routes: Arc::new(Mutex::new(HashMap::new())),
+            out_tx,
+            out_rx,
+            err_tx,
+            err_rx,
+            pong: Arc::new(Notify::new()),
+        }
+    }
+
+    /// The handles a reader task needs to dispatch inbound frames.
+    fn inbound(&self) -> Inbound {
+        Inbound {
+            routes: Arc::clone(&self.routes),
+            err_tx: self.err_tx.clone(),
+            pong: Arc::clone(&self.pong),
+            out_tx: self.out_tx.clone(),
+        }
+    }
 }
 
 impl QuicMQClient {
@@ -99,45 +156,135 @@ impl QuicMQClient {
     /// # }
     /// ```
     pub async fn connect(config: ClientConfig) -> Result<Self, ClientError> {
+        let timeout = config.connect_timeout();
+        tokio::time::timeout(timeout, Self::connect_inner(config))
+            .await
+            .map_err(|_| ClientError::Timeout("connect"))?
+    }
+
+    /// Tries each configuration in order and returns the first client that
+    /// connects.
+    ///
+    /// Intended for transport fallback: list a QUIC configuration first and a
+    /// WebSocket one after it, so networks that block UDP still connect. Every
+    /// configuration gets its own connect timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns the last configuration's error if none connects, or
+    /// [`ClientError::Connect`] if `configs` is empty.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn run() -> Result<(), quicmq_client::ClientError> {
+    /// use quicmq_client::{ClientConfig, QuicMQClient, Transport};
+    ///
+    /// let quic = ClientConfig::new("203.0.113.7:4242".parse().expect("addr"));
+    /// let ws = ClientConfig::new("203.0.113.7:443".parse().expect("addr"))
+    ///     .with_transport(Transport::websocket());
+    /// let client = QuicMQClient::connect_with_fallback([quic, ws]).await?;
+    /// # let _ = client;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn connect_with_fallback(
+        configs: impl IntoIterator<Item = ClientConfig>,
+    ) -> Result<Self, ClientError> {
+        let mut last = ClientError::Connect("no client configurations given".to_string());
+        for config in configs {
+            match Self::connect(config).await {
+                Ok(client) => return Ok(client),
+                Err(e) => {
+                    debug!(error = %e, "connect attempt failed; trying next configuration");
+                    last = e;
+                }
+            }
+        }
+        Err(last)
+    }
+
+    async fn connect_inner(config: ClientConfig) -> Result<Self, ClientError> {
+        match config.transport().clone() {
+            Transport::Quic => Self::connect_quic(config).await,
+            Transport::WebSocket(options) => Self::connect_websocket(config, options).await,
+        }
+    }
+
+    /// Connects over QUIC: one control stream, one stream per subscription.
+    async fn connect_quic(config: ClientConfig) -> Result<Self, ClientError> {
         let endpoint = config.build_endpoint()?;
         let connecting = endpoint
             .connect(config.server_addr, config.server_name())
             .map_err(|e| ClientError::Connect(e.to_string()))?;
         let connection = connecting.await?;
 
-        // Phase 1: a single bidi stream carries every frame in both directions.
+        // A single bidi control stream carries every frame the client sends.
         let (send, recv) = connection.open_bi().await?;
 
-        let routes: Routes = Arc::new(Mutex::new(HashMap::new()));
-        let (out_tx, out_rx) = mpsc::channel::<Frame>(OUTBOUND_CAPACITY);
-        let (err_tx, err_rx) = mpsc::channel::<ProtocolErrorReport>(OUTBOUND_CAPACITY);
-        let pong = Arc::new(Notify::new());
-
-        let writer = tokio::spawn(writer_task(send, out_rx));
-        let reader = tokio::spawn(control_reader_task(
-            recv,
-            Arc::clone(&routes),
-            err_tx,
-            Arc::clone(&pong),
-            // The reader replies to a broker PING with a PONG by queueing it for
-            // the writer task, which owns the control send stream.
-            out_tx.clone(),
-        ));
+        let plumbing = Plumbing::new();
+        let reader = tokio::spawn(control_reader_task(recv, plumbing.inbound()));
         // The broker opens one unidirectional stream per topic subscription and
         // sends that topic's DELIVER frames on it. Accept those streams and read
         // each in its own task so a slow consumer on one topic never blocks
         // delivery on another.
-        let acceptor = tokio::spawn(acceptor_task(connection.clone(), Arc::clone(&routes)));
+        let acceptor = tokio::spawn(acceptor_task(
+            connection.clone(),
+            Arc::clone(&plumbing.routes),
+        ));
+        let Plumbing {
+            routes,
+            out_tx,
+            out_rx,
+            err_rx,
+            pong,
+            ..
+        } = plumbing;
+        let writer = tokio::spawn(writer_task(send, out_rx));
 
         Ok(Self {
-            connection,
+            link: Link::Quic(connection),
             outbound: out_tx,
             routes,
             error_rx: Mutex::new(err_rx),
             pong,
-            reader,
+            tasks: vec![reader, acceptor],
             writer,
-            acceptor,
+        })
+    }
+
+    /// Connects over WebSocket: every frame shares the one socket.
+    async fn connect_websocket(
+        config: ClientConfig,
+        options: WebSocketOptions,
+    ) -> Result<Self, ClientError> {
+        let ws = websocket::connect(&config, &options).await?;
+        let (sink, stream) = ws.split();
+
+        let plumbing = Plumbing::new();
+        let reader = tokio::spawn(websocket_reader_task(
+            websocket::FrameReader::new(stream, options.idle_timeout),
+            plumbing.inbound(),
+        ));
+        let Plumbing {
+            routes,
+            out_tx,
+            out_rx,
+            err_rx,
+            pong,
+            ..
+        } = plumbing;
+        let close = Arc::new(Notify::new());
+        let writer = tokio::spawn(websocket::writer_task(sink, out_rx, Arc::clone(&close)));
+
+        Ok(Self {
+            link: Link::WebSocket { close },
+            outbound: out_tx,
+            routes,
+            error_rx: Mutex::new(err_rx),
+            pong,
+            tasks: vec![reader],
+            writer,
         })
     }
 
@@ -354,19 +501,31 @@ impl QuicMQClient {
 
     /// Closes the connection cleanly.
     ///
-    /// Sends a QUIC CONNECTION_CLOSE; the background tasks then end on their
-    /// own. Dropping the client without calling this also closes it.
+    /// Sends a QUIC CONNECTION_CLOSE, or a WebSocket close frame; the
+    /// background tasks then end on their own. Dropping the client without
+    /// calling this also closes it.
     pub fn close(&self) {
-        self.connection.close(0u32.into(), b"client closing");
+        match &self.link {
+            Link::Quic(connection) => connection.close(0u32.into(), b"client closing"),
+            Link::WebSocket { close } => close.notify_one(),
+        }
     }
 }
 
 impl Drop for QuicMQClient {
     fn drop(&mut self) {
-        self.connection.close(0u32.into(), b"client dropped");
-        self.reader.abort();
-        self.writer.abort();
-        self.acceptor.abort();
+        for task in &self.tasks {
+            task.abort();
+        }
+        match &self.link {
+            Link::Quic(connection) => {
+                connection.close(0u32.into(), b"client dropped");
+                self.writer.abort();
+            }
+            // Leave the writer running just long enough to send the close
+            // frame; it ends itself, bounded by a short timeout.
+            Link::WebSocket { close } => close.notify_one(),
+        }
     }
 }
 
@@ -415,45 +574,66 @@ async fn writer_task(mut send: quinn::SendStream, mut out_rx: mpsc::Receiver<Fra
     let _ = send.finish();
 }
 
-/// Reads the control stream: `ERROR` and `PONG` replies, `PING` keepalives, plus
-/// any `DELIVER` frames that arrive on it (the broker delivers on per-topic uni
-/// streams, but routing a stray control-stream `DELIVER` is harmless and
-/// future-proof).
-async fn control_reader_task(
-    mut recv: quinn::RecvStream,
+/// The handles a reader task uses to act on inbound frames.
+struct Inbound {
     routes: Routes,
     err_tx: mpsc::Sender<ProtocolErrorReport>,
     pong: Arc<Notify>,
     out_tx: mpsc::Sender<Frame>,
-) {
-    loop {
-        match read_frame(&mut recv).await {
-            Ok(Frame::Deliver {
+}
+
+impl Inbound {
+    /// Acts on one frame received on the control channel (or, over
+    /// WebSocket, on the only channel).
+    async fn dispatch(&self, frame: Frame) {
+        match frame {
+            Frame::Deliver {
                 msg_id,
                 topic,
                 content_type,
                 priority,
                 payload,
-            }) => {
-                route_delivery(&routes, msg_id, topic, content_type, priority, payload).await;
+            } => {
+                route_delivery(&self.routes, msg_id, topic, content_type, priority, payload).await;
             }
-            Ok(Frame::Error { code, message }) => {
+            Frame::Error { code, message } => {
                 warn!(?code, %message, "broker reported error");
                 // Best-effort surface to `next_error`; if no one is listening
                 // and the channel is full, dropping the report is acceptable.
-                let _ = err_tx.try_send(ProtocolErrorReport { code, message });
+                let _ = self.err_tx.try_send(ProtocolErrorReport { code, message });
             }
             // A PING from the broker is an application-level keepalive; reply
             // with a PONG over the control stream so the broker sees liveness.
-            Ok(Frame::Ping) => {
-                let _ = out_tx.send(Frame::Pong).await;
+            Frame::Ping => {
+                let _ = self.out_tx.send(Frame::Pong).await;
             }
             // A PONG acknowledges a flush. `notify_one` stores a permit if no
             // waiter is parked yet, so a PONG that arrives before `flush` reaches
             // its `.await` is not lost — the subsequent await consumes the permit.
-            Ok(Frame::Pong) => pong.notify_one(),
+            Frame::Pong => self.pong.notify_one(),
             // Broker-only-inbound frame types arriving here are protocol noise.
-            Ok(other) => debug!(?other, "ignoring unexpected frame from broker"),
+            other => debug!(?other, "ignoring unexpected frame from broker"),
+        }
+    }
+
+    /// Called when the connection has ended. Clears the routing table so every
+    /// subscriber's delivery channel is dropped; this wakes any task awaiting
+    /// `next()` with a `ConnectionClosed` rather than letting it hang. The
+    /// client itself also holds a clone of `routes`, so without this the
+    /// senders would survive.
+    async fn connection_ended(&self) {
+        self.routes.lock().await.clear();
+    }
+}
+
+/// Reads the QUIC control stream: `ERROR` and `PONG` replies, `PING`
+/// keepalives, plus any `DELIVER` frames that arrive on it (the broker delivers
+/// on per-topic uni streams, but routing a stray control-stream `DELIVER` is
+/// harmless and future-proof).
+async fn control_reader_task(mut recv: quinn::RecvStream, inbound: Inbound) {
+    loop {
+        match read_frame(&mut recv).await {
+            Ok(frame) => inbound.dispatch(frame).await,
             Err(ProtocolError::UnexpectedEof) => {
                 debug!("broker closed the control stream");
                 break;
@@ -464,13 +644,30 @@ async fn control_reader_task(
             }
         }
     }
+    inbound.connection_ended().await;
+}
 
-    // The control stream has ended, which means the connection is closing. Clear
-    // the routing table so every subscriber's delivery channel is dropped; this
-    // wakes any task awaiting `next()` with a `ConnectionClosed` rather than
-    // letting it hang. The client itself also holds a clone of `routes`, so
-    // without this the senders would survive.
-    routes.lock().await.clear();
+/// Reads every inbound frame of a WebSocket connection.
+async fn websocket_reader_task(
+    mut reader: websocket::FrameReader<websocket::ClientWsStream>,
+    inbound: Inbound,
+) {
+    loop {
+        match reader.next_frame().await {
+            Ok(frame) => inbound.dispatch(frame).await,
+            Err(ProtocolError::UnexpectedEof) => {
+                debug!("broker closed the websocket");
+                break;
+            }
+            Err(ProtocolError::Io(e)) => {
+                debug!(error = %e, "client websocket reader stopping");
+                break;
+            }
+            // A single malformed frame does not end the connection.
+            Err(e) => debug!(error = %e, "ignoring malformed frame from broker"),
+        }
+    }
+    inbound.connection_ended().await;
 }
 
 /// Accepts the broker's per-topic delivery streams, reading each in its own

@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use quinn::crypto::rustls::QuicClientConfig;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -13,15 +14,79 @@ use crate::error::ClientError;
 /// The ALPN protocol identifier; must match the broker's.
 const ALPN: &[u8] = b"quicmq/1";
 
+/// The default bound on [`QuicMQClient::connect`](crate::QuicMQClient::connect):
+/// transport setup plus, when a token is configured, authentication.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The default time a WebSocket client waits without receiving anything from
+/// the broker before treating the connection as lost. The broker pings idle
+/// WebSocket clients every 20 seconds by default.
+pub const DEFAULT_WEBSOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Which transport a [`crate::QuicMQClient`] connects over.
+///
+/// Both carry the identical frame protocol and expose the identical client
+/// API, so an application can fall back from QUIC to WebSocket (for example on
+/// networks that block UDP) by changing only its [`ClientConfig`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Transport {
+    /// QUIC (the default): one control stream plus one stream per
+    /// subscription, so a slow topic never delays another.
+    #[default]
+    Quic,
+    /// A WebSocket (`wss://` or `ws://`) to the broker's WebSocket listener.
+    /// All topics share the one connection.
+    WebSocket(WebSocketOptions),
+}
+
+impl Transport {
+    /// WebSocket over TLS (`wss://`) with default options.
+    pub fn websocket() -> Self {
+        Transport::WebSocket(WebSocketOptions::default())
+    }
+}
+
+/// Options for [`Transport::WebSocket`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebSocketOptions {
+    /// Use TLS (`wss://`). Defaults to `true`. Set `false` only for a broker
+    /// listener deliberately configured for plain `ws://`, such as one behind a
+    /// TLS-terminating proxy on a trusted network.
+    pub tls: bool,
+    /// The HTTP request path for the upgrade. Defaults to `/`. The broker
+    /// accepts any path; a fronting proxy may route on it.
+    pub path: String,
+    /// How long to wait without any traffic from the broker before treating
+    /// the connection as lost. Must exceed the broker's ping interval.
+    pub idle_timeout: Duration,
+}
+
+impl Default for WebSocketOptions {
+    fn default() -> Self {
+        Self {
+            tls: true,
+            path: "/".to_string(),
+            idle_timeout: DEFAULT_WEBSOCKET_IDLE_TIMEOUT,
+        }
+    }
+}
+
 /// Configuration for a [`crate::QuicMQClient`].
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
-    /// The broker's socket address.
+    /// The broker's socket address: its QUIC endpoint, or its WebSocket
+    /// listener when [`Transport::WebSocket`] is selected.
     pub server_addr: SocketAddr,
-    /// The server name presented in the TLS SNI / certificate check.
+    /// The server name presented in the TLS SNI / certificate check (and the
+    /// WebSocket `Host` header).
     server_name: String,
     /// Whether to accept any server certificate without verification.
     accept_any_cert: bool,
+    /// The transport to connect over.
+    transport: Transport,
+    /// Bound on the whole of `connect`.
+    connect_timeout: Duration,
 }
 
 impl ClientConfig {
@@ -35,7 +100,36 @@ impl ClientConfig {
             server_addr,
             server_name: "localhost".to_string(),
             accept_any_cert: false,
+            transport: Transport::Quic,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
         }
+    }
+
+    /// Selects the transport. The default is [`Transport::Quic`].
+    ///
+    /// `server_addr` must point at the matching broker listener: the QUIC
+    /// endpoint for QUIC, the WebSocket listener for WebSocket.
+    pub fn with_transport(mut self, transport: Transport) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    /// Returns the selected transport.
+    pub fn transport(&self) -> &Transport {
+        &self.transport
+    }
+
+    /// Bounds the whole of [`connect`](crate::QuicMQClient::connect) —
+    /// transport handshake and, when a token is set, authentication. Defaults
+    /// to [`DEFAULT_CONNECT_TIMEOUT`].
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    /// Returns the connect timeout.
+    pub fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
     }
 
     /// Sets the server name used for the TLS certificate check and SNI.
@@ -64,7 +158,7 @@ impl ClientConfig {
     /// Builds a configured quinn [`Endpoint`](quinn::Endpoint) bound to an
     /// ephemeral local address.
     pub(crate) fn build_endpoint(&self) -> Result<quinn::Endpoint, ClientError> {
-        let crypto = self.rustls_config()?;
+        let crypto = self.rustls_config(ALPN)?;
         let quic_crypto = QuicClientConfig::try_from(crypto)
             .map_err(|e| ClientError::Tls(format!("failed to build QUIC crypto: {e}")))?;
         let client_config = quinn::ClientConfig::new(Arc::new(quic_crypto));
@@ -79,8 +173,8 @@ impl ClientConfig {
         Ok(endpoint)
     }
 
-    /// Builds the rustls client configuration.
-    fn rustls_config(&self) -> Result<rustls::ClientConfig, ClientError> {
+    /// Builds the rustls client configuration, offering `alpn`.
+    pub(crate) fn rustls_config(&self, alpn: &[u8]) -> Result<rustls::ClientConfig, ClientError> {
         let mut config = if self.accept_any_cert {
             rustls::ClientConfig::builder()
                 .dangerous()
@@ -98,7 +192,7 @@ impl ClientConfig {
                 .with_root_certificates(roots)
                 .with_no_client_auth()
         };
-        config.alpn_protocols = vec![ALPN.to_vec()];
+        config.alpn_protocols = vec![alpn.to_vec()];
         Ok(config)
     }
 }
