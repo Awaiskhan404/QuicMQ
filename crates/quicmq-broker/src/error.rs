@@ -16,6 +16,15 @@ pub enum BrokerError {
         source: std::io::Error,
     },
 
+    /// Binding the WebSocket listener to its address failed.
+    #[error("failed to bind WebSocket listener to {addr}: {source}")]
+    WebSocketBind {
+        /// The address the broker tried to bind.
+        addr: SocketAddr,
+        /// The underlying I/O error.
+        source: std::io::Error,
+    },
+
     /// Generating or loading the TLS certificate failed.
     #[error("TLS configuration error: {0}")]
     Tls(String),

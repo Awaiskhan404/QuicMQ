@@ -215,6 +215,76 @@ impl ConnectionHandler {
         .await
     }
 
+    /// Serves a WebSocket connection: completes the (optional) TLS and the
+    /// WebSocket handshakes within `config.handshake_timeout`, then serves the
+    /// same protocol as [`run_quic`](Self::run_quic) over it.
+    pub(crate) async fn run_websocket(
+        self,
+        stream: tokio::net::TcpStream,
+        peer: std::net::SocketAddr,
+        config: crate::config::WebSocketConfig,
+        acceptor: Option<tokio_rustls::TlsAcceptor>,
+    ) {
+        let span = info_span!(
+            "connection::run",
+            connection_id = %self.connection_id,
+            %peer,
+            transport = TransportKind::WebSocket.as_str(),
+        );
+        async move {
+            let handshake = tokio::select! {
+                result = tokio::time::timeout(
+                    config.handshake_timeout,
+                    crate::websocket::handshake(stream, acceptor.as_ref()),
+                ) => result,
+                _ = self.cancel.cancelled() => return,
+            };
+            let ws = match handshake {
+                Ok(Ok(ws)) => ws,
+                Ok(Err(e)) => {
+                    debug!(error = %e, "websocket handshake failed");
+                    return;
+                }
+                Err(_) => {
+                    debug!("websocket handshake timed out");
+                    return;
+                }
+            };
+
+            broker_metrics::connection_opened();
+            debug!("connection opened");
+
+            let (sink, stream) = ws.split();
+            let (out_tx, out_rx) = mpsc::channel::<Frame>(CONTROL_CAPACITY);
+            let writer = tokio::spawn(crate::websocket::writer_task(
+                sink,
+                out_rx,
+                config.ping_interval,
+                self.cancel.child_token(),
+            ));
+            let deliveries = DeliveryOpener::Shared(out_tx.clone());
+            let result = self
+                .serve(Session {
+                    reader: ControlReader::WebSocket(crate::websocket::WsReader::new(
+                        stream,
+                        config.idle_timeout,
+                    )),
+                    out_tx,
+                    writer,
+                    deliveries,
+                })
+                .await;
+
+            broker_metrics::connection_closed();
+            match result {
+                Ok(()) => debug!("connection closed cleanly"),
+                Err(e) => debug!(error = %e, "connection ended"),
+            }
+        }
+        .instrument(span)
+        .await
+    }
+
     /// Serves an established session, whatever its transport, until the client
     /// disconnects or the broker shuts down.
     async fn serve(&self, session: Session) -> Result<(), ConnError> {

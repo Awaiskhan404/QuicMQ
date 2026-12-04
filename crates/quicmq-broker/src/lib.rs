@@ -16,8 +16,9 @@ mod registry;
 mod server;
 mod tls;
 mod transport;
+mod websocket;
 
-pub use config::{BrokerConfig, CertificateConfig, RateLimitConfig};
+pub use config::{BrokerConfig, CertificateConfig, RateLimitConfig, WebSocketConfig, WebSocketTls};
 pub use error::BrokerError;
 pub use server::Broker;
 pub use transport::TransportKind;

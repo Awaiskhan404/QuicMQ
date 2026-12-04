@@ -51,6 +51,82 @@ pub struct RateLimitConfig {
     pub per_duration: Duration,
 }
 
+/// The default WebSocket opening-handshake timeout (TCP accept to upgraded).
+pub const DEFAULT_WEBSOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The default interval at which the broker pings idle WebSocket clients.
+pub const DEFAULT_WEBSOCKET_PING_INTERVAL: Duration = Duration::from_secs(20);
+
+/// The default time without any inbound WebSocket traffic (including pong
+/// replies to the broker's pings) after which a connection is closed.
+pub const DEFAULT_WEBSOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How the WebSocket listener secures its connections.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum WebSocketTls {
+    /// Serve `wss://`, using the same certificate as the QUIC endpoint
+    /// ([`BrokerConfig::certificate`]). The default.
+    #[default]
+    BrokerCertificate,
+    /// Serve plain `ws://` with no TLS.
+    ///
+    /// Only for deployments where a reverse proxy or load balancer terminates
+    /// TLS in front of the broker. Never expose a plain listener directly.
+    Plain,
+}
+
+/// Configuration for the optional WebSocket listener.
+///
+/// The WebSocket listener speaks exactly the same frame protocol as QUIC: each
+/// binary WebSocket message carries one or more complete frames in the
+/// standard `[u32 length][u8 type][payload]` encoding, and every subscription's
+/// `DELIVER` frames are multiplexed onto the one connection (each `DELIVER`
+/// names its topic). Authentication, authorization hooks, delivery classes,
+/// rate limits and metrics behave identically on both transports.
+///
+/// WebSocket runs over a single TCP connection, so unlike QUIC a client that
+/// stops reading one topic eventually stalls delivery of its other topics on
+/// that connection. It never stalls publishers or other clients.
+#[derive(Debug, Clone)]
+pub struct WebSocketConfig {
+    /// The TCP address the WebSocket listener binds.
+    pub listen_addr: SocketAddr,
+    /// `wss://` with the broker certificate (default) or plain `ws://`.
+    pub tls: WebSocketTls,
+    /// Maximum time from TCP accept to a completed TLS and WebSocket
+    /// handshake; slower peers are dropped.
+    pub handshake_timeout: Duration,
+    /// How often the broker sends a WebSocket ping on an idle connection.
+    pub ping_interval: Duration,
+    /// How long the broker waits without receiving anything (messages, pings
+    /// or pongs) before treating the client as gone. Must comfortably exceed
+    /// `ping_interval`.
+    pub idle_timeout: Duration,
+}
+
+impl WebSocketConfig {
+    /// A `wss://` listener on `listen_addr` using the broker certificate and
+    /// the default timeouts.
+    pub fn new(listen_addr: SocketAddr) -> Self {
+        Self {
+            listen_addr,
+            tls: WebSocketTls::BrokerCertificate,
+            handshake_timeout: DEFAULT_WEBSOCKET_HANDSHAKE_TIMEOUT,
+            ping_interval: DEFAULT_WEBSOCKET_PING_INTERVAL,
+            idle_timeout: DEFAULT_WEBSOCKET_IDLE_TIMEOUT,
+        }
+    }
+
+    /// A plain `ws://` listener on `listen_addr`, for use behind a
+    /// TLS-terminating proxy. See [`WebSocketTls::Plain`].
+    pub fn plain(listen_addr: SocketAddr) -> Self {
+        Self {
+            tls: WebSocketTls::Plain,
+            ..Self::new(listen_addr)
+        }
+    }
+}
+
 /// Configuration for a [`crate::Broker`].
 #[derive(Debug, Clone)]
 pub struct BrokerConfig {
@@ -84,6 +160,8 @@ pub struct BrokerConfig {
     /// Capacity of each per-priority delivery channel, per subscriber. Four such
     /// channels (Critical/High/Normal/Low) exist per subscriber.
     pub priority_channel_capacity: usize,
+    /// The optional WebSocket listener. `None` (the default) serves QUIC only.
+    pub websocket: Option<WebSocketConfig>,
 }
 
 impl BrokerConfig {
@@ -102,6 +180,7 @@ impl BrokerConfig {
             default_rate_limit: None,
             batch: None,
             priority_channel_capacity: DEFAULT_PRIORITY_CHANNEL_CAPACITY,
+            websocket: None,
         }
     }
 }

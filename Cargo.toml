@@ -33,6 +33,11 @@ metrics-exporter-prometheus = { version = "0.16", default-features = false }
 axum        = { version = "0.7", default-features = false, features = ["tokio", "http1"] }
 tower       = { version = "0.5", features = ["limit"] }
 criterion   = { version = "0.5", features = ["async_tokio"] }
+# WebSocket transport. TLS is layered on with tokio-rustls (ring provider, to
+# match `rustls` above) rather than tungstenite's own TLS features, so the
+# broker and client keep full control of certificates and verification.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 
 # Internal crates
 quicmq-core   = { path = "crates/quicmq-core" }

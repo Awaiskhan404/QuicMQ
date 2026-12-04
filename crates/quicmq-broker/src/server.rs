@@ -1,27 +1,39 @@
-//! The [`Broker`]: binds the QUIC endpoint and accepts connections.
+//! The [`Broker`]: binds the QUIC endpoint (and optional WebSocket listener)
+//! and accepts connections.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use quinn::Endpoint;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info};
+use tokio_util::task::TaskTracker;
+use tracing::{debug, info, warn};
 
-use crate::config::BrokerConfig;
+use crate::config::{BrokerConfig, WebSocketTls};
 use crate::connection::ConnectionHandler;
 use crate::error::BrokerError;
 use crate::registry::Registry;
 use crate::tls;
+use crate::websocket::WsListener;
+
+/// How long [`Broker::run`] waits, after shutdown is requested, for in-flight
+/// connection handlers to finish their teardown.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
 /// A running quicmq broker.
 ///
-/// Construct one with [`Broker::bind`], which opens the QUIC endpoint so the
-/// bound address is known, then drive it with [`Broker::run`].
+/// Construct one with [`Broker::bind`], which opens the QUIC endpoint (and the
+/// WebSocket listener, if configured) so the bound addresses are known, then
+/// drive it with [`Broker::run`].
 pub struct Broker {
     endpoint: Endpoint,
+    websocket: Option<WsListener>,
     registry: Arc<Registry>,
     config: Arc<BrokerConfig>,
     cancel: CancellationToken,
+    /// Every connection handler task, so shutdown can wait for them.
+    tracker: TaskTracker,
 }
 
 impl Broker {
@@ -39,16 +51,38 @@ impl Broker {
     ///
     /// # Errors
     ///
-    /// Returns [`BrokerError`] if the TLS certificate cannot be built, the
+    /// Returns [`BrokerError`] if the TLS certificate cannot be built, a
     /// socket cannot be bound, or the WAL cannot be scanned.
     pub async fn bind(config: BrokerConfig) -> Result<Self, BrokerError> {
-        let server_config = tls::server_config(&config.certificate)?;
+        let identity = tls::load_identity(&config.certificate)?;
+        let server_config = tls::server_config(&identity)?;
         let endpoint = Endpoint::server(server_config, config.listen_addr).map_err(|source| {
             BrokerError::Bind {
                 addr: config.listen_addr,
                 source,
             }
         })?;
+
+        let websocket = match &config.websocket {
+            Some(ws) => {
+                let listener = tokio::net::TcpListener::bind(ws.listen_addr)
+                    .await
+                    .map_err(|source| BrokerError::WebSocketBind {
+                        addr: ws.listen_addr,
+                        source,
+                    })?;
+                let acceptor = match ws.tls {
+                    WebSocketTls::BrokerCertificate => Some(tls::websocket_acceptor(&identity)?),
+                    WebSocketTls::Plain => None,
+                };
+                Some(WsListener {
+                    listener,
+                    acceptor,
+                    config: ws.clone(),
+                })
+            }
+            None => None,
+        };
 
         // Resume the id sequence from the WAL so ids stay unique across restarts.
         let start_id = Registry::next_id_from_wal(&config.wal_dir).await?;
@@ -66,9 +100,11 @@ impl Broker {
         ));
         Ok(Self {
             endpoint,
+            websocket,
             registry,
             config: Arc::new(config),
             cancel,
+            tracker: TaskTracker::new(),
         })
     }
 
@@ -84,6 +120,28 @@ impl Broker {
             .map_err(|e| BrokerError::Tls(format!("endpoint has no local address: {e}")))
     }
 
+    /// Returns the address the WebSocket listener is bound to, or `None` when
+    /// no WebSocket listener is configured.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BrokerError::WebSocketBind`] only if the bound listener has
+    /// no local address, which should not happen.
+    pub fn local_websocket_addr(&self) -> Result<Option<SocketAddr>, BrokerError> {
+        match &self.websocket {
+            Some(ws) => {
+                ws.listener
+                    .local_addr()
+                    .map(Some)
+                    .map_err(|source| BrokerError::WebSocketBind {
+                        addr: ws.config.listen_addr,
+                        source,
+                    })
+            }
+            None => Ok(None),
+        }
+    }
+
     /// Returns a handle that, when cancelled, triggers graceful shutdown.
     ///
     /// Cloning the token is cheap; call `.cancel()` on the clone from anywhere
@@ -96,16 +154,22 @@ impl Broker {
     ///
     /// Each accepted connection is handled in its own task. On shutdown the
     /// loop stops accepting, signals in-flight handlers via their child tokens,
-    /// and closes the endpoint.
+    /// closes the endpoint, and waits (bounded) for every handler to finish its
+    /// teardown before returning.
     ///
     /// # Errors
     ///
     /// Returns [`BrokerError`] only for unrecoverable endpoint failures.
     /// Per-connection errors are handled inside the connection tasks and never
     /// bubble up here.
-    pub async fn run(self) -> Result<(), BrokerError> {
+    pub async fn run(mut self) -> Result<(), BrokerError> {
         let local = self.local_addr()?;
         info!(%local, "broker listening");
+
+        let websocket_task = match self.websocket.take() {
+            Some(ws) => Some(self.spawn_websocket_listener(ws)?),
+            None => None,
+        };
 
         // Start the Prometheus scrape endpoint if configured. The recorder is
         // installed here (process-global, once) and the endpoint runs in its own
@@ -149,6 +213,22 @@ impl Broker {
         self.endpoint.close(0u32.into(), b"broker shutting down");
         self.endpoint.wait_idle().await;
 
+        // The WebSocket accept loop observes the same token; then wait for
+        // every connection handler (both transports) to finish tearing down.
+        if let Some(task) = websocket_task {
+            let _ = task.await;
+        }
+        self.tracker.close();
+        if tokio::time::timeout(SHUTDOWN_GRACE, self.tracker.wait())
+            .await
+            .is_err()
+        {
+            warn!(
+                remaining = self.tracker.len(),
+                "connection handlers still running after shutdown grace period"
+            );
+        }
+
         // The metrics endpoint shares the broker's cancellation token, so the
         // `wait_idle` above has already signalled it to stop; await its task so
         // shutdown is clean. A JoinError is not actionable here.
@@ -166,10 +246,10 @@ impl Broker {
         let config = Arc::clone(&self.config);
         let cancel = self.cancel.child_token();
 
-        // Fire-and-forget: each connection is independent and self-contained.
-        // Its lifetime is bounded by the client and by `cancel`, so we do not
-        // retain the JoinHandle — dropping it detaches the task by design.
-        tokio::spawn(async move {
+        // Each connection is independent and self-contained. Its lifetime is
+        // bounded by the client and by `cancel`; the tracker lets shutdown wait
+        // for it without retaining a JoinHandle per connection.
+        self.tracker.spawn(async move {
             let connection = match incoming.await {
                 Ok(connection) => connection,
                 Err(e) => {
@@ -181,5 +261,46 @@ impl Broker {
                 .run_quic(connection)
                 .await;
         });
+    }
+
+    /// Starts the WebSocket accept loop as its own task.
+    fn spawn_websocket_listener(
+        &self,
+        ws: WsListener,
+    ) -> Result<tokio::task::JoinHandle<()>, BrokerError> {
+        let addr = ws
+            .listener
+            .local_addr()
+            .map_err(|source| BrokerError::WebSocketBind {
+                addr: ws.config.listen_addr,
+                source,
+            })?;
+        let scheme = match ws.acceptor {
+            Some(_) => "wss",
+            None => "ws",
+        };
+        info!(%addr, scheme, "websocket listener started");
+
+        let registry = Arc::clone(&self.registry);
+        let config = Arc::clone(&self.config);
+        let cancel = self.cancel.clone();
+        let WsListener {
+            listener,
+            acceptor,
+            config: ws_config,
+        } = ws;
+        Ok(tokio::spawn(crate::websocket::accept_loop(
+            listener,
+            self.tracker.clone(),
+            cancel.clone(),
+            move |stream, peer| {
+                ConnectionHandler::new(
+                    Arc::clone(&registry),
+                    Arc::clone(&config),
+                    cancel.child_token(),
+                )
+                .run_websocket(stream, peer, ws_config.clone(), acceptor.clone())
+            },
+        )))
     }
 }

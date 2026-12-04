@@ -9,14 +9,19 @@
 //! - a [`DeliveryOpener`] that creates one [`DeliverySink`] per subscription.
 //!
 //! Over QUIC the control channel is the client's bidirectional stream and each
-//! delivery sink is a dedicated unidirectional stream. Keeping these as enums
-//! rather than trait objects keeps the per-frame hot path free of boxing.
+//! delivery sink is a dedicated unidirectional stream. Over WebSocket every
+//! direction shares the one socket: the reader decodes frames from binary
+//! messages and every delivery sink feeds the connection's single writer.
+//! Keeping these as enums rather than trait objects keeps the per-frame hot
+//! path free of boxing.
 
 use quicmq_core::codec::{read_frame_with_limit, write_frame};
 use quicmq_core::{Frame, ProtocolError};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
+
+use crate::websocket::WsReader;
 
 /// The wire transport a client connection arrived on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -25,6 +30,9 @@ pub enum TransportKind {
     /// A QUIC connection: one control stream plus one delivery stream per
     /// subscription.
     Quic,
+    /// A WebSocket connection (`ws://` or `wss://`): every frame in both
+    /// directions travels over the one socket.
+    WebSocket,
 }
 
 impl TransportKind {
@@ -32,6 +40,7 @@ impl TransportKind {
     pub fn as_str(self) -> &'static str {
         match self {
             TransportKind::Quic => "quic",
+            TransportKind::WebSocket => "websocket",
         }
     }
 }
@@ -46,6 +55,8 @@ impl std::fmt::Display for TransportKind {
 pub(crate) enum ControlReader {
     /// The receive half of the client's QUIC control stream.
     Quic(quinn::RecvStream),
+    /// The inbound half of a WebSocket.
+    WebSocket(WsReader),
 }
 
 impl ControlReader {
@@ -56,6 +67,7 @@ impl ControlReader {
     pub(crate) async fn read_frame(&mut self, max_payload: u32) -> Result<Frame, ProtocolError> {
         match self {
             ControlReader::Quic(recv) => read_frame_with_limit(recv, max_payload).await,
+            ControlReader::WebSocket(reader) => reader.read_frame(max_payload).await,
         }
     }
 }
@@ -64,6 +76,8 @@ impl ControlReader {
 pub(crate) enum DeliveryOpener {
     /// Opens a fresh unidirectional QUIC stream per subscription.
     Quic(quinn::Connection),
+    /// Hands every subscription the connection's single outbound channel.
+    Shared(mpsc::Sender<Frame>),
 }
 
 impl DeliveryOpener {
@@ -73,6 +87,7 @@ impl DeliveryOpener {
             DeliveryOpener::Quic(connection) => {
                 Ok(DeliverySink::Quic(connection.open_uni().await?))
             }
+            DeliveryOpener::Shared(out_tx) => Ok(DeliverySink::Shared(out_tx.clone())),
         }
     }
 }
@@ -81,13 +96,21 @@ impl DeliveryOpener {
 pub(crate) enum DeliverySink {
     /// A dedicated unidirectional QUIC stream.
     Quic(quinn::SendStream),
+    /// The connection's shared outbound channel (WebSocket).
+    Shared(mpsc::Sender<Frame>),
 }
 
 impl DeliverySink {
     /// Writes one frame. An error means the sink is gone for good.
-    async fn write(&mut self, frame: &Frame) -> Result<(), ProtocolError> {
+    async fn write(&mut self, frame: Frame) -> Result<(), ProtocolError> {
         match self {
-            DeliverySink::Quic(send) => write_frame(send, frame).await,
+            DeliverySink::Quic(send) => write_frame(send, &frame).await,
+            DeliverySink::Shared(out_tx) => out_tx.send(frame).await.map_err(|_| {
+                ProtocolError::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "connection writer has stopped",
+                ))
+            }),
         }
     }
 
@@ -97,6 +120,9 @@ impl DeliverySink {
             DeliverySink::Quic(send) => {
                 let _ = send.finish();
             }
+            // The shared writer belongs to the connection, not the
+            // subscription; dropping this sender is all a subscription does.
+            DeliverySink::Shared(_) => {}
         }
     }
 }
@@ -112,7 +138,7 @@ pub(crate) async fn delivery_writer_task(
         tokio::select! {
             maybe_frame = delivery_rx.recv() => match maybe_frame {
                 Some(frame) => {
-                    if let Err(e) = sink.write(&frame).await {
+                    if let Err(e) = sink.write(frame).await {
                         debug!(error = %e, "delivery write failed; ending writer");
                         return;
                     }
