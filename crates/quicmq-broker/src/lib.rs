@@ -15,7 +15,9 @@ mod rate_limit;
 mod registry;
 mod server;
 mod tls;
+mod transport;
 
 pub use config::{BrokerConfig, CertificateConfig, RateLimitConfig};
 pub use error::BrokerError;
 pub use server::Broker;
+pub use transport::TransportKind;

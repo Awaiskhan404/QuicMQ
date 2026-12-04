@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::StreamExt;
-use quicmq_core::codec::{read_frame, write_frame};
+use quicmq_core::codec::MAX_FRAME_PAYLOAD;
 use quicmq_core::{ErrorCode, Frame, Message, MessageId, ProtocolError, TopicName};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -43,6 +43,10 @@ use uuid::Uuid;
 use crate::config::BrokerConfig;
 use crate::metrics::{self as broker_metrics};
 use crate::registry::{Registry, SubscriberId};
+use crate::transport::{
+    delivery_writer_task, is_disconnect, quic_control_writer_task, ControlReader, DeliveryOpener,
+    TransportKind,
+};
 
 /// Capacity of each topic's delivery channel feeding its uni-stream writer.
 ///
@@ -53,6 +57,25 @@ const DELIVERY_CAPACITY: usize = 256;
 
 /// Capacity of the control stream's outbound frame channel.
 const CONTROL_CAPACITY: usize = 256;
+
+/// How long teardown waits for the control writer to flush queued frames (for
+/// example a final `ERROR`) before abandoning it.
+const WRITER_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The transport-specific pieces a connection is served over.
+///
+/// Built by a transport entry point ([`ConnectionHandler::run_quic`]) and then
+/// consumed by the transport-neutral [`ConnectionHandler::serve`].
+struct Session {
+    /// Inbound frames from the client.
+    reader: ControlReader,
+    /// Outbound control frames, drained by `writer`.
+    out_tx: mpsc::Sender<Frame>,
+    /// The task owning the control channel's send side.
+    writer: tokio::task::JoinHandle<()>,
+    /// Opens one delivery sink per subscription.
+    deliveries: DeliveryOpener,
+}
 
 /// Per-topic subscription state held by the command loop.
 struct Subscription {
@@ -114,8 +137,8 @@ impl ConnectionHandler {
         }
     }
 
-    /// Serves the connection until the client disconnects or the broker shuts
-    /// down.
+    /// Serves a QUIC connection until the client disconnects or the broker
+    /// shuts down.
     ///
     /// Errors that are part of normal operation — the client closing the
     /// connection, a stream finishing — are logged at debug level and not
@@ -124,19 +147,20 @@ impl ConnectionHandler {
     /// The whole connection lifetime runs inside a `connection::run` span
     /// carrying the `connection_id`, so every event and child span emitted while
     /// serving this client is attributed to it.
-    pub async fn run(self, connection: quinn::Connection) {
+    pub async fn run_quic(self, connection: quinn::Connection) {
         let peer = connection.remote_address();
         let span = info_span!(
             "connection::run",
             connection_id = %self.connection_id,
             %peer,
+            transport = TransportKind::Quic.as_str(),
         );
         async move {
             // The connection is now accepted and being served; account it in the
             // active-connections gauge for its whole lifetime.
             broker_metrics::connection_opened();
             debug!("connection opened");
-            let result = self.serve(connection).await;
+            let result = self.serve_quic(connection).await;
             broker_metrics::connection_closed();
             match result {
                 Ok(()) => debug!("connection closed cleanly"),
@@ -147,8 +171,8 @@ impl ConnectionHandler {
         .await
     }
 
-    /// The fallible body of [`run`](Self::run).
-    async fn serve(&self, connection: quinn::Connection) -> Result<(), ConnError> {
+    /// Accepts the QUIC control stream and serves the connection over it.
+    async fn serve_quic(&self, connection: quinn::Connection) -> Result<(), ConnError> {
         // The control stream: a single bidi stream the client opens on connect.
         // Accepting it is a distinct lifecycle event, traced under its own span.
         // `Ok(None)` is clean cancellation before the stream opened.
@@ -168,7 +192,7 @@ impl ConnectionHandler {
         .instrument(accept_span)
         .await?;
 
-        let (send, mut recv) = match accepted {
+        let (send, recv) = match accepted {
             Some(pair) => pair,
             None => return Ok(()),
         };
@@ -176,7 +200,30 @@ impl ConnectionHandler {
         // A writer task owns the control send stream; the command loop and
         // PING/PONG/ERROR replies write by sending frames down this channel.
         let (out_tx, out_rx) = mpsc::channel::<Frame>(CONTROL_CAPACITY);
-        let writer = tokio::spawn(control_writer_task(send, out_rx, self.cancel.child_token()));
+        let writer = tokio::spawn(quic_control_writer_task(
+            send,
+            out_rx,
+            self.cancel.child_token(),
+        ));
+
+        self.serve(Session {
+            reader: ControlReader::Quic(recv),
+            out_tx,
+            writer,
+            deliveries: DeliveryOpener::Quic(connection),
+        })
+        .await
+    }
+
+    /// Serves an established session, whatever its transport, until the client
+    /// disconnects or the broker shuts down.
+    async fn serve(&self, session: Session) -> Result<(), ConnError> {
+        let Session {
+            mut reader,
+            out_tx,
+            writer,
+            deliveries,
+        } = session;
 
         // One entry per active topic subscription on this connection.
         let mut subscriptions: HashMap<TopicName, Subscription> = HashMap::new();
@@ -192,9 +239,9 @@ impl ConnectionHandler {
 
         let result = self
             .command_loop(
-                &mut recv,
+                &mut reader,
                 &out_tx,
-                &connection,
+                &deliveries,
                 &mut subscriptions,
                 &mut rate_limiter,
             )
@@ -205,8 +252,19 @@ impl ConnectionHandler {
             sub.shutdown(&self.registry);
         }
         drop(out_tx);
-        // Awaiting the writer flushes buffered control frames; ignore a JoinError.
-        let _ = writer.await;
+        drop(deliveries);
+        // Awaiting the writer flushes buffered control frames. A writer stuck on
+        // a peer that stopped reading is abandoned after a bound.
+        let mut writer = writer;
+        if tokio::time::timeout(WRITER_DRAIN_TIMEOUT, &mut writer)
+            .await
+            .is_err()
+        {
+            writer.abort();
+        }
+        // Stop anything this connection spawned that is still running (replay
+        // tasks in particular).
+        self.cancel.cancel();
 
         result
     }
@@ -214,15 +272,15 @@ impl ConnectionHandler {
     /// Reads and dispatches frames until the stream ends or shutdown fires.
     async fn command_loop(
         &self,
-        recv: &mut quinn::RecvStream,
+        reader: &mut ControlReader,
         out_tx: &mpsc::Sender<Frame>,
-        connection: &quinn::Connection,
+        deliveries: &DeliveryOpener,
         subscriptions: &mut HashMap<TopicName, Subscription>,
         rate_limiter: &mut Option<crate::rate_limit::PublishRateLimiter>,
     ) -> Result<(), ConnError> {
         loop {
             let frame = tokio::select! {
-                read = read_frame(recv) => read,
+                read = reader.read_frame(MAX_FRAME_PAYLOAD) => read,
                 _ = self.cancel.cancelled() => {
                     // Graceful broker shutdown: tell the client and stop.
                     let _ = out_tx
@@ -237,7 +295,7 @@ impl ConnectionHandler {
 
             match frame {
                 Ok(frame) => {
-                    self.handle_frame(frame, out_tx, connection, subscriptions, rate_limiter)
+                    self.handle_frame(frame, out_tx, deliveries, subscriptions, rate_limiter)
                         .await?
                 }
                 // The client closing the connection — a clean EOF or a transport
@@ -277,7 +335,7 @@ impl ConnectionHandler {
         &self,
         frame: Frame,
         out_tx: &mpsc::Sender<Frame>,
-        connection: &quinn::Connection,
+        deliveries: &DeliveryOpener,
         subscriptions: &mut HashMap<TopicName, Subscription>,
         rate_limiter: &mut Option<crate::rate_limit::PublishRateLimiter>,
     ) -> Result<(), ConnError> {
@@ -286,7 +344,7 @@ impl ConnectionHandler {
             command = command_name(&frame),
             topic = frame_topic(&frame),
         );
-        self.dispatch_frame(frame, out_tx, connection, subscriptions, rate_limiter)
+        self.dispatch_frame(frame, out_tx, deliveries, subscriptions, rate_limiter)
             .instrument(span)
             .await
     }
@@ -297,13 +355,13 @@ impl ConnectionHandler {
         &self,
         frame: Frame,
         out_tx: &mpsc::Sender<Frame>,
-        connection: &quinn::Connection,
+        deliveries: &DeliveryOpener,
         subscriptions: &mut HashMap<TopicName, Subscription>,
         rate_limiter: &mut Option<crate::rate_limit::PublishRateLimiter>,
     ) -> Result<(), ConnError> {
         match frame {
             Frame::Subscribe { topic } => {
-                self.handle_subscribe(topic, out_tx, connection, subscriptions)
+                self.handle_subscribe(topic, out_tx, deliveries, subscriptions)
                     .await?;
             }
             Frame::Publish {
@@ -354,13 +412,13 @@ impl ConnectionHandler {
         Ok(())
     }
 
-    /// Handles a `SUBSCRIBE`: opens the topic's dedicated uni stream and starts
-    /// its forwarder and writer tasks.
+    /// Handles a `SUBSCRIBE`: opens the topic's dedicated delivery sink (a uni
+    /// stream over QUIC) and starts its forwarder and writer tasks.
     async fn handle_subscribe(
         &self,
         topic: TopicName,
         out_tx: &mpsc::Sender<Frame>,
-        connection: &quinn::Connection,
+        deliveries: &DeliveryOpener,
         subscriptions: &mut HashMap<TopicName, Subscription>,
     ) -> Result<(), ConnError> {
         debug!("subscribe");
@@ -386,11 +444,11 @@ impl ConnectionHandler {
             }
         };
 
-        // Dedicated uni stream for this topic's deliveries.
-        let uni = connection.open_uni().await?;
+        // Dedicated sink for this topic's deliveries.
+        let sink = deliveries.open().await?;
         let (delivery_tx, delivery_rx) = mpsc::channel::<Frame>(DELIVERY_CAPACITY);
         let writer = tokio::spawn(delivery_writer_task(
-            uni,
+            sink,
             delivery_rx,
             self.cancel.child_token(),
         ));
@@ -550,64 +608,6 @@ impl ConnectionHandler {
         // the delivery channel closes, or the connection is cancelled.
         tokio::spawn(replay_task(reader, from, delivery_tx, cancel));
         Ok(())
-    }
-}
-
-/// Owns the control send stream and writes every outbound frame in order.
-async fn control_writer_task(
-    mut send: quinn::SendStream,
-    mut out_rx: mpsc::Receiver<Frame>,
-    cancel: CancellationToken,
-) {
-    loop {
-        tokio::select! {
-            maybe_frame = out_rx.recv() => match maybe_frame {
-                Some(frame) => {
-                    if let Err(e) = write_frame(&mut send, &frame).await {
-                        debug!(error = %e, "control write failed; ending writer");
-                        return;
-                    }
-                }
-                // All senders dropped: connection is tearing down. Finish the
-                // stream so the client sees a clean end.
-                None => {
-                    let _ = send.finish();
-                    return;
-                }
-            },
-            _ = cancel.cancelled() => {
-                let _ = send.finish();
-                return;
-            }
-        }
-    }
-}
-
-/// Owns one topic's unidirectional delivery stream and writes its frames.
-async fn delivery_writer_task(
-    mut send: quinn::SendStream,
-    mut delivery_rx: mpsc::Receiver<Frame>,
-    cancel: CancellationToken,
-) {
-    loop {
-        tokio::select! {
-            maybe_frame = delivery_rx.recv() => match maybe_frame {
-                Some(frame) => {
-                    if let Err(e) = write_frame(&mut send, &frame).await {
-                        debug!(error = %e, "delivery write failed; ending writer");
-                        return;
-                    }
-                }
-                None => {
-                    let _ = send.finish();
-                    return;
-                }
-            },
-            _ = cancel.cancelled() => {
-                let _ = send.finish();
-                return;
-            }
-        }
     }
 }
 
@@ -824,23 +824,6 @@ fn frame_topic(frame: &Frame) -> &str {
         | Frame::Auth { .. }
         | Frame::AuthOk { .. } => "",
     }
-}
-
-/// Returns `true` if an I/O error from the frame reader means the connection
-/// has closed, rather than that the client sent a malformed frame.
-///
-/// quinn maps a lost or closed connection to [`std::io::ErrorKind::NotConnected`]
-/// and a peer reset to [`std::io::ErrorKind::ConnectionReset`] when surfacing
-/// `ReadError` through `AsyncRead`. We also treat the usual transport-shutdown
-/// kinds as disconnects. A genuine protocol fault (for example quinn's
-/// illegal-ordered-read, which maps to `InvalidInput`) is deliberately not
-/// matched here so it still reaches the malformed-frame path.
-fn is_disconnect(error: &std::io::Error) -> bool {
-    use std::io::ErrorKind::*;
-    matches!(
-        error.kind(),
-        UnexpectedEof | NotConnected | ConnectionReset | ConnectionAborted | BrokenPipe
-    )
 }
 
 /// Internal connection error type, kept private to this module.

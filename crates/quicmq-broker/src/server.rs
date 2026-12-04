@@ -178,7 +178,7 @@ impl Broker {
                 }
             };
             ConnectionHandler::new(registry, config, cancel)
-                .run(connection)
+                .run_quic(connection)
                 .await;
         });
     }
