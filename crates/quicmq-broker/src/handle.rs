@@ -45,7 +45,7 @@ use crate::registry::{Registry, SubscriberId, SubscriberReceiver};
 /// #[async_trait]
 /// impl Hooks for Greeter {
 ///     async fn on_connect(&self, principal: &Principal, _connection: &ConnectionInfo) {
-///         if let Ok(topic) = TopicName::new(format!("inbox.{}", principal.id())) {
+///         if let Ok(topic) = TopicName::new(format!("direct.{}", principal.id())) {
 ///             let _ = self.broker.publish(topic, Bytes::from_static(b"welcome")).await;
 ///         }
 ///     }

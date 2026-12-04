@@ -42,21 +42,21 @@ impl Authenticator for TokenIsId {
     }
 }
 
-/// A generic per-principal inbox policy, using a broker handle from a hook:
-/// - `on_connect` publishes a welcome message to `inbox.<principal id>`;
-/// - a principal may subscribe only to its own `inbox.<id>`;
+/// A generic per-principal topic policy, using a broker handle from a hook:
+/// - `on_connect` publishes a welcome message to `direct.<principal id>`;
+/// - a principal may subscribe only to its own `direct.<id>`;
 /// - no network client may publish at all.
-struct InboxHooks {
+struct DirectTopicHooks {
     broker: BrokerHandle,
 }
 
 #[async_trait]
-impl Hooks for InboxHooks {
+impl Hooks for DirectTopicHooks {
     async fn on_connect(&self, principal: &Principal, _: &ConnectionInfo) {
-        if let Ok(inbox) = TopicName::new(format!("inbox.{}", principal.id())) {
+        if let Ok(direct) = TopicName::new(format!("direct.{}", principal.id())) {
             let _ = self
                 .broker
-                .publish(inbox, Bytes::from(format!("welcome {}", principal.id())))
+                .publish(direct, Bytes::from(format!("welcome {}", principal.id())))
                 .await;
         }
     }
@@ -66,10 +66,10 @@ impl Hooks for InboxHooks {
         principal: &Principal,
         topic: &TopicName,
     ) -> Result<(), Denied> {
-        if topic.as_str() == format!("inbox.{}", principal.id()) {
+        if topic.as_str() == format!("direct.{}", principal.id()) {
             Ok(())
         } else {
-            Err(Denied::new("only your own inbox"))
+            Err(Denied::new("only your own direct topic"))
         }
     }
 
@@ -140,7 +140,7 @@ async fn hook_holding_a_handle_publishes_to_the_principal_on_connect(wire: Wire)
         |c| c,
         |b, handle| {
             b.with_authenticator(Arc::new(TokenIsId))
-                .with_hooks(Arc::new(InboxHooks { broker: handle }))
+                .with_hooks(Arc::new(DirectTopicHooks { broker: handle }))
         },
     )
     .await;
@@ -149,22 +149,22 @@ async fn hook_holding_a_handle_publishes_to_the_principal_on_connect(wire: Wire)
         .await
         .expect("connects");
     // `on_connect` finished before connect returned, so the welcome is
-    // already in the durable inbox: subscribe and replay it.
-    let mut inbox = client
-        .subscribe(topic("inbox.p42"))
+    // already in the durable direct topic: subscribe and replay it.
+    let mut direct = client
+        .subscribe(topic("direct.p42"))
         .await
         .expect("subscribe");
     client
-        .replay(topic("inbox.p42"), MessageId(0))
+        .replay(topic("direct.p42"), MessageId(0))
         .await
         .expect("replay");
     assert_eq!(
-        next_within(&mut inbox).await.payload,
+        next_within(&mut direct).await.payload,
         Bytes::from_static(b"welcome p42")
     );
 
-    // The same policy keeps other principals' inboxes private.
-    let _other = client.subscribe(topic("inbox.p7")).await.expect("queues");
+    // The same policy keeps other principals' direct topics private.
+    let _other = client.subscribe(topic("direct.p7")).await.expect("queues");
     assert_eq!(
         common::error_within(&client, Duration::from_secs(5)).await,
         Some(quicmq_core::ErrorCode::NotAuthorized)
@@ -177,26 +177,26 @@ async fn handle_publishes_bypass_hooks(wire: Wire) {
         |c| c,
         |b, handle| {
             b.with_authenticator(Arc::new(TokenIsId))
-                .with_hooks(Arc::new(InboxHooks { broker: handle }))
+                .with_hooks(Arc::new(DirectTopicHooks { broker: handle }))
         },
     )
     .await;
     let client = QuicMQClient::connect(broker.client_config(wire).with_auth_token("p1"))
         .await
         .expect("connects");
-    let mut inbox = client
-        .subscribe(topic("inbox.p1"))
+    let mut direct = client
+        .subscribe(topic("direct.p1"))
         .await
         .expect("subscribe");
     client.flush().await.expect("subscription established");
 
     // Network publishes are refused by the hooks; the trusted handle is not.
     handle
-        .publish(topic("inbox.p1"), Bytes::from_static(b"direct"))
+        .publish(topic("direct.p1"), Bytes::from_static(b"direct"))
         .await
         .expect("in-process publish");
     assert_eq!(
-        next_within(&mut inbox).await.payload,
+        next_within(&mut direct).await.payload,
         Bytes::from_static(b"direct")
     );
     broker.shutdown().await;
