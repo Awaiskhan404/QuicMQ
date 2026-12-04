@@ -12,6 +12,7 @@ mod config;
 mod connection;
 mod delivery;
 mod error;
+mod handle;
 mod hooks;
 mod metrics;
 mod rate_limit;
@@ -35,6 +36,7 @@ pub use delivery::{
 /// themselves.
 pub use async_trait::async_trait;
 pub use error::BrokerError;
+pub use handle::{BrokerHandle, LocalSubscription, PublishReceipt};
 pub use hooks::{AllowAll, Denied, Hooks};
 pub use server::Broker;
 pub use transport::TransportKind;

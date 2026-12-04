@@ -16,7 +16,9 @@
 //!   idle timeout, or broker shutdown.
 //!
 //! A denial sends the client an `ERROR` with code `NOT_AUTHORIZED` and leaves
-//! the connection open.
+//! the connection open. In-process operations through a
+//! [`BrokerHandle`](crate::BrokerHandle) are trusted and never consult hooks;
+//! a hook may itself hold a handle (see [`Broker::handle`](crate::Broker::handle)).
 //!
 //! Hooks run inline on the connection's command loop, so a slow hook delays
 //! that connection (and only that connection). Keep them fast, or hand slow

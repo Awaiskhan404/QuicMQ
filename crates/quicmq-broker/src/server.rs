@@ -15,6 +15,7 @@ use crate::config::{BrokerConfig, WebSocketTls};
 use crate::connection::{BrokerContext, ConnectionHandler};
 use crate::delivery::DeliveryClassResolver;
 use crate::error::BrokerError;
+use crate::handle::BrokerHandle;
 use crate::hooks::{AllowAll, Hooks};
 use crate::registry::Registry;
 use crate::tls;
@@ -119,6 +120,20 @@ impl Broker {
             authenticator: None,
             hooks: Arc::new(AllowAll),
         })
+    }
+
+    /// Returns an in-process handle for publishing and subscribing without a
+    /// network connection.
+    ///
+    /// Available as soon as the broker is bound — before [`run`](Self::run) —
+    /// so hooks constructed afterwards can hold one. In-process operations are
+    /// trusted and bypass authentication and hooks; see [`BrokerHandle`].
+    pub fn handle(&self) -> BrokerHandle {
+        BrokerHandle::new(
+            Arc::clone(&self.registry),
+            Arc::clone(&self.config),
+            self.cancel.clone(),
+        )
     }
 
     /// Decides each topic's [`DeliveryClass`](crate::DeliveryClass) with
