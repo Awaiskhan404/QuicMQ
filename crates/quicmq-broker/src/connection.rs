@@ -334,11 +334,19 @@ impl ConnectionHandler {
             }
             // The broker is the receiver, never the sender, of these frames.
             // A client sending them is misbehaving; reject without disconnecting.
-            Frame::Deliver { .. } | Frame::Error { .. } => {
+            Frame::Deliver { .. } | Frame::Error { .. } | Frame::AuthOk { .. } => {
                 let _ = out_tx
                     .send(Frame::Error {
                         code: ErrorCode::MalformedFrame,
                         message: "client sent a broker-only frame type".to_string(),
+                    })
+                    .await;
+            }
+            Frame::Auth { .. } => {
+                let _ = out_tx
+                    .send(Frame::Error {
+                        code: ErrorCode::MalformedFrame,
+                        message: "AUTH is not supported by this broker".to_string(),
                     })
                     .await;
             }
@@ -796,6 +804,8 @@ fn command_name(frame: &Frame) -> &'static str {
         Frame::Pong => "PONG",
         Frame::Ack { .. } => "ACK",
         Frame::Replay { .. } => "REPLAY",
+        Frame::Auth { .. } => "AUTH",
+        Frame::AuthOk { .. } => "AUTH_OK",
     }
 }
 
@@ -807,7 +817,12 @@ fn frame_topic(frame: &Frame) -> &str {
         | Frame::Publish { topic, .. }
         | Frame::Deliver { topic, .. }
         | Frame::Replay { topic, .. } => topic.as_str(),
-        Frame::Error { .. } | Frame::Ping | Frame::Pong | Frame::Ack { .. } => "",
+        Frame::Error { .. }
+        | Frame::Ping
+        | Frame::Pong
+        | Frame::Ack { .. }
+        | Frame::Auth { .. }
+        | Frame::AuthOk { .. } => "",
     }
 }
 

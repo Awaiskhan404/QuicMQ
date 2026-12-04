@@ -20,6 +20,16 @@ pub enum ErrorCode {
     MalformedFrame = 1005,
     /// The connection exceeded its configured publish rate limit.
     RateLimited = 1006,
+    /// Authentication failed: the first frame was not `AUTH`, the token was
+    /// rejected, or it did not arrive in time. The broker closes the
+    /// connection after sending this code.
+    AuthenticationFailed = 1007,
+    /// The connection's principal is not permitted to perform the requested
+    /// operation on the topic. The connection stays open.
+    NotAuthorized = 1008,
+    /// `REPLAY` was requested for a topic that keeps no history (an ephemeral
+    /// topic). The connection stays open.
+    ReplayUnavailable = 1009,
 }
 
 impl ErrorCode {
@@ -39,6 +49,9 @@ impl ErrorCode {
             1004 => Some(Self::UnknownFrameType),
             1005 => Some(Self::MalformedFrame),
             1006 => Some(Self::RateLimited),
+            1007 => Some(Self::AuthenticationFailed),
+            1008 => Some(Self::NotAuthorized),
+            1009 => Some(Self::ReplayUnavailable),
             _ => None,
         }
     }

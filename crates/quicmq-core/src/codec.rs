@@ -17,8 +17,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::content_type::ContentType;
 use crate::error::{ErrorCode, ProtocolError};
 use crate::frame::{
-    Frame, TYPE_ACK, TYPE_DELIVER, TYPE_ERROR, TYPE_PING, TYPE_PONG, TYPE_PUBLISH, TYPE_REPLAY,
-    TYPE_SUBSCRIBE,
+    Frame, TYPE_ACK, TYPE_AUTH, TYPE_AUTH_OK, TYPE_DELIVER, TYPE_ERROR, TYPE_PING, TYPE_PONG,
+    TYPE_PUBLISH, TYPE_REPLAY, TYPE_SUBSCRIBE,
 };
 use crate::message::MessageId;
 use crate::priority::Priority;
@@ -32,6 +32,9 @@ use crate::topic::TopicName;
 /// oversized publishes with a clean `ERROR` frame rather than the decoder
 /// tearing the connection down first.
 pub const MAX_FRAME_PAYLOAD: u32 = 8 * 1024 * 1024;
+
+/// The size of a frame header on the wire: a `u32` length and a `u8` type.
+pub const FRAME_HEADER_LEN: usize = 5;
 
 /// Serializes a [`Frame`] into a length-prefixed byte buffer.
 ///
@@ -83,6 +86,15 @@ pub fn encode_frame(frame: &Frame) -> Bytes {
             put_topic(&mut payload, topic);
         }
         Frame::Ping | Frame::Pong => {}
+        Frame::Auth { token } => {
+            payload.put_slice(token);
+        }
+        Frame::AuthOk { principal_id } => {
+            let id = truncate_utf8(principal_id, u16::MAX as usize);
+            // `truncate_utf8` guarantees the length fits in a u16.
+            payload.put_u16(id.len() as u16);
+            payload.put_slice(id.as_bytes());
+        }
     }
 
     let mut out = BytesMut::with_capacity(5 + payload.len());
@@ -119,14 +131,38 @@ pub async fn read_frame<R>(reader: &mut R) -> Result<Frame, ProtocolError>
 where
     R: AsyncRead + Unpin,
 {
-    let mut header = [0u8; 5];
+    read_frame_with_limit(reader, MAX_FRAME_PAYLOAD).await
+}
+
+/// Reads a single [`Frame`] whose payload may be at most `max_payload` bytes.
+///
+/// Identical to [`read_frame`] except for the size ceiling, which is checked
+/// against the length prefix *before* any payload is buffered. A receiver uses
+/// a tighter limit while it does not yet trust the peer — for example while
+/// waiting for an `AUTH` frame — so an unauthenticated peer cannot make it
+/// allocate a full [`MAX_FRAME_PAYLOAD`] buffer. A `max_payload` above
+/// [`MAX_FRAME_PAYLOAD`] is clamped to it.
+///
+/// # Errors
+///
+/// As [`read_frame`], with [`ProtocolError::FrameTooLarge`] reported against
+/// `max_payload`.
+pub async fn read_frame_with_limit<R>(
+    reader: &mut R,
+    max_payload: u32,
+) -> Result<Frame, ProtocolError>
+where
+    R: AsyncRead + Unpin,
+{
+    let max_payload = max_payload.min(MAX_FRAME_PAYLOAD);
+    let mut header = [0u8; FRAME_HEADER_LEN];
     read_exact_or_eof(reader, &mut header).await?;
 
     let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
     let type_byte = header[4];
 
-    if length > MAX_FRAME_PAYLOAD {
-        return Err(ProtocolError::FrameTooLarge(length, MAX_FRAME_PAYLOAD));
+    if length > max_payload {
+        return Err(ProtocolError::FrameTooLarge(length, max_payload));
     }
 
     let mut payload = vec![0u8; length as usize];
@@ -135,6 +171,45 @@ where
     }
 
     decode_frame(type_byte, Bytes::from(payload))
+}
+
+/// Decodes the frame at the front of `buf`, advancing `buf` past it.
+///
+/// This is the synchronous counterpart of [`read_frame_with_limit`] for
+/// transports that deliver data in discrete messages (such as WebSocket),
+/// where one message carries one or more complete frames. Call it repeatedly
+/// until `buf` is empty to decode every frame in a message.
+///
+/// # Errors
+///
+/// - [`ProtocolError::Malformed`] if `buf` ends partway through a frame. A
+///   message-framed transport never splits a frame across messages, so a
+///   short buffer is a malformed message rather than "wait for more bytes".
+///   `buf` is left empty in that case so the caller does not retry it.
+/// - [`ProtocolError::FrameTooLarge`] if the length prefix exceeds
+///   `max_payload` (clamped to [`MAX_FRAME_PAYLOAD`]); `buf` is left empty.
+/// - Any payload-parsing error from [`decode_frame`]; `buf` has already been
+///   advanced past the offending frame, so decoding may continue.
+pub fn decode_frame_from(buf: &mut Bytes, max_payload: u32) -> Result<Frame, ProtocolError> {
+    let max_payload = max_payload.min(MAX_FRAME_PAYLOAD);
+    if buf.len() < FRAME_HEADER_LEN {
+        buf.clear();
+        return Err(ProtocolError::Malformed("frame header truncated"));
+    }
+    let length = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let type_byte = buf[4];
+    if length > max_payload {
+        buf.clear();
+        return Err(ProtocolError::FrameTooLarge(length, max_payload));
+    }
+    let total = FRAME_HEADER_LEN + length as usize;
+    if buf.len() < total {
+        buf.clear();
+        return Err(ProtocolError::Malformed("frame payload truncated"));
+    }
+    let mut frame = buf.split_to(total);
+    frame.advance(FRAME_HEADER_LEN);
+    decode_frame(type_byte, frame)
 }
 
 /// Decodes a frame from its already-read type byte and payload bytes.
@@ -218,8 +293,36 @@ pub fn decode_frame(type_byte: u8, mut payload: Bytes) -> Result<Frame, Protocol
             let topic = get_topic(&mut payload)?;
             Ok(Frame::Replay { topic, from })
         }
+        TYPE_AUTH => Ok(Frame::Auth { token: payload }),
+        TYPE_AUTH_OK => {
+            if payload.remaining() < 2 {
+                return Err(ProtocolError::Malformed("AUTH_OK missing id length"));
+            }
+            let id_len = payload.get_u16() as usize;
+            if payload.remaining() < id_len {
+                return Err(ProtocolError::Malformed("AUTH_OK id truncated"));
+            }
+            let id_bytes = payload.split_to(id_len);
+            let principal_id = String::from_utf8(id_bytes.to_vec())
+                .map_err(|_| ProtocolError::Malformed("AUTH_OK id is not valid UTF-8"))?;
+            // Any remaining bytes are reserved for future extensions.
+            Ok(Frame::AuthOk { principal_id })
+        }
         other => Err(ProtocolError::UnknownFrameType(other)),
     }
+}
+
+/// Returns the longest prefix of `s` that is at most `max` bytes and ends on a
+/// UTF-8 character boundary.
+fn truncate_utf8(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// Writes a `u16`-prefixed topic name into `buf`.
@@ -516,5 +619,174 @@ mod tests {
         let mut reader = std::io::Cursor::new(bytes);
         let err = read_frame(&mut reader).await.expect_err("must error");
         assert!(matches!(err, ProtocolError::FrameTooLarge(_, _)));
+    }
+
+    #[tokio::test]
+    async fn frame_encode_decode_roundtrip_auth() {
+        let frame = Frame::Auth {
+            token: Bytes::from_static(b"opaque\x00token\xff"),
+        };
+        assert_eq!(roundtrip(frame.clone()).await, frame);
+    }
+
+    #[tokio::test]
+    async fn frame_encode_decode_roundtrip_auth_with_empty_token() {
+        let frame = Frame::Auth {
+            token: Bytes::new(),
+        };
+        assert_eq!(roundtrip(frame.clone()).await, frame);
+    }
+
+    #[tokio::test]
+    async fn frame_encode_decode_roundtrip_auth_ok() {
+        let frame = Frame::AuthOk {
+            principal_id: "user-42".to_string(),
+        };
+        assert_eq!(roundtrip(frame.clone()).await, frame);
+    }
+
+    #[test]
+    fn auth_wire_layout_is_the_raw_token() {
+        let encoded = encode_frame(&Frame::Auth {
+            token: Bytes::from_static(b"abc"),
+        });
+        assert_eq!(&encoded[..], &[0, 0, 0, 3, TYPE_AUTH, b'a', b'b', b'c']);
+    }
+
+    #[test]
+    fn auth_ok_wire_layout_is_length_prefixed_id() {
+        let encoded = encode_frame(&Frame::AuthOk {
+            principal_id: "id".to_string(),
+        });
+        assert_eq!(&encoded[..], &[0, 0, 0, 4, TYPE_AUTH_OK, 0, 2, b'i', b'd']);
+    }
+
+    #[test]
+    fn auth_ok_decoder_ignores_reserved_trailing_bytes() {
+        let payload = Bytes::from_static(&[0, 1, b'x', 0xAA, 0xBB]);
+        let frame = decode_frame(TYPE_AUTH_OK, payload).expect("decodes");
+        assert_eq!(
+            frame,
+            Frame::AuthOk {
+                principal_id: "x".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn auth_ok_decoder_rejects_truncated_id() {
+        let payload = Bytes::from_static(&[0, 5, b'x']);
+        let err = decode_frame(TYPE_AUTH_OK, payload).expect_err("must error");
+        assert!(matches!(err, ProtocolError::Malformed(_)));
+    }
+
+    #[test]
+    fn auth_ok_encoder_truncates_on_char_boundary() {
+        // 'é' is two bytes; a limit landing inside it must back off to 0.
+        assert_eq!(truncate_utf8("é", 1), "");
+        assert_eq!(truncate_utf8("aé", 2), "a");
+        assert_eq!(truncate_utf8("abc", 10), "abc");
+    }
+
+    #[test]
+    fn new_error_codes_roundtrip_through_u16() {
+        for code in [
+            ErrorCode::AuthenticationFailed,
+            ErrorCode::NotAuthorized,
+            ErrorCode::ReplayUnavailable,
+        ] {
+            assert_eq!(ErrorCode::from_u16(code.as_u16()), Some(code));
+        }
+        assert_eq!(ErrorCode::AuthenticationFailed.as_u16(), 1007);
+        assert_eq!(ErrorCode::NotAuthorized.as_u16(), 1008);
+        assert_eq!(ErrorCode::ReplayUnavailable.as_u16(), 1009);
+    }
+
+    #[tokio::test]
+    async fn read_frame_with_limit_rejects_payload_over_limit_before_buffering() {
+        // Claims 100 payload bytes against a 16-byte limit; no payload follows,
+        // so a reader that tried to buffer it would see EOF instead.
+        let mut bytes = 100u32.to_be_bytes().to_vec();
+        bytes.push(TYPE_AUTH);
+        let mut reader = std::io::Cursor::new(bytes);
+        let err = read_frame_with_limit(&mut reader, 16)
+            .await
+            .expect_err("must error");
+        assert!(matches!(err, ProtocolError::FrameTooLarge(100, 16)));
+    }
+
+    #[tokio::test]
+    async fn read_frame_with_limit_accepts_payload_at_limit() {
+        let frame = Frame::Auth {
+            token: Bytes::from_static(&[1u8; 16]),
+        };
+        let mut reader = std::io::Cursor::new(encode_frame(&frame).to_vec());
+        let decoded = read_frame_with_limit(&mut reader, 16)
+            .await
+            .expect("decodes");
+        assert_eq!(decoded, frame);
+    }
+
+    #[test]
+    fn decode_frame_from_decodes_consecutive_frames() {
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(&encode_frame(&Frame::Ping));
+        buf.extend_from_slice(&encode_frame(&Frame::Subscribe {
+            topic: topic("a.b"),
+        }));
+        let mut buf = buf.freeze();
+
+        assert_eq!(
+            decode_frame_from(&mut buf, MAX_FRAME_PAYLOAD).expect("first"),
+            Frame::Ping
+        );
+        assert_eq!(
+            decode_frame_from(&mut buf, MAX_FRAME_PAYLOAD).expect("second"),
+            Frame::Subscribe {
+                topic: topic("a.b")
+            }
+        );
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn decode_frame_from_rejects_truncated_frame_and_drains_buffer() {
+        let encoded = encode_frame(&Frame::Subscribe {
+            topic: topic("abc"),
+        });
+        let mut buf = encoded.slice(..encoded.len() - 1);
+        let err = decode_frame_from(&mut buf, MAX_FRAME_PAYLOAD).expect_err("must error");
+        assert!(matches!(err, ProtocolError::Malformed(_)));
+        assert!(buf.is_empty(), "a truncated message must not be retried");
+
+        let mut short = Bytes::from_static(&[0, 0, 0]);
+        let err = decode_frame_from(&mut short, MAX_FRAME_PAYLOAD).expect_err("must error");
+        assert!(matches!(err, ProtocolError::Malformed(_)));
+    }
+
+    #[test]
+    fn decode_frame_from_skips_past_a_frame_with_a_bad_payload() {
+        // A PING with a non-empty payload is malformed, but its length prefix
+        // is intact, so decoding can resume at the following frame.
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(&[0, 0, 0, 1, TYPE_PING, 0xFF]);
+        buf.extend_from_slice(&encode_frame(&Frame::Pong));
+        let mut buf = buf.freeze();
+        assert!(decode_frame_from(&mut buf, MAX_FRAME_PAYLOAD).is_err());
+        assert_eq!(
+            decode_frame_from(&mut buf, MAX_FRAME_PAYLOAD).expect("resumes"),
+            Frame::Pong
+        );
+    }
+
+    #[test]
+    fn decode_frame_from_enforces_limit() {
+        let encoded = encode_frame(&Frame::Auth {
+            token: Bytes::from_static(&[0u8; 32]),
+        });
+        let mut buf = encoded.clone();
+        let err = decode_frame_from(&mut buf, 8).expect_err("must error");
+        assert!(matches!(err, ProtocolError::FrameTooLarge(32, 8)));
+        assert!(buf.is_empty());
     }
 }

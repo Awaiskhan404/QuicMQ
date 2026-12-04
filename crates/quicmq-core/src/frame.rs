@@ -14,6 +14,19 @@
 //! All other frames (`SUBSCRIBE`, `ERROR`, `PING`, `PONG`, `ACK`, `REPLAY`) are
 //! unchanged from protocol version 1. There is no explicit version byte on the
 //! wire yet — an explicit version negotiation is Phase 6 scope.
+//!
+//! # Authentication frames
+//!
+//! `AUTH` and `AUTH_OK` are additive: a client that never sends `AUTH` and a
+//! broker with no authenticator configured interoperate exactly as before.
+//!
+//! ```text
+//! AUTH     [token: bytes]                       (client -> broker)
+//! AUTH_OK  [u16 id_len][principal_id: utf8]     (broker -> client)
+//! ```
+//!
+//! The `AUTH` payload is the opaque token, verbatim. Bytes after the principal
+//! id in `AUTH_OK` are reserved for future use and ignored by decoders.
 
 use bytes::Bytes;
 
@@ -39,6 +52,10 @@ pub const TYPE_PONG: u8 = 0x06;
 pub const TYPE_ACK: u8 = 0x07;
 /// Frame type byte for `REPLAY`.
 pub const TYPE_REPLAY: u8 = 0x08;
+/// Frame type byte for `AUTH`.
+pub const TYPE_AUTH: u8 = 0x09;
+/// Frame type byte for `AUTH_OK`.
+pub const TYPE_AUTH_OK: u8 = 0x0A;
 
 /// A single protocol frame, decoded from or ready to encode to the wire.
 ///
@@ -105,6 +122,22 @@ pub enum Frame {
         /// The lowest message id to replay, inclusive.
         from: MessageId,
     },
+    /// A client's credentials, sent as the first frame on a connection to a
+    /// broker that requires authentication.
+    ///
+    /// The token is opaque to the protocol: the broker hands it unchanged to
+    /// its configured authenticator.
+    Auth {
+        /// The opaque authentication token.
+        token: Bytes,
+    },
+    /// The broker's confirmation that an `AUTH` frame was accepted.
+    ///
+    /// Carries the stable id of the principal the connection is now bound to.
+    AuthOk {
+        /// The id of the authenticated principal.
+        principal_id: String,
+    },
 }
 
 impl Frame {
@@ -119,6 +152,8 @@ impl Frame {
             Frame::Pong => TYPE_PONG,
             Frame::Ack { .. } => TYPE_ACK,
             Frame::Replay { .. } => TYPE_REPLAY,
+            Frame::Auth { .. } => TYPE_AUTH,
+            Frame::AuthOk { .. } => TYPE_AUTH_OK,
         }
     }
 }
