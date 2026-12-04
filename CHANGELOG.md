@@ -5,6 +5,85 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Token authentication on connect** (`quicmq-broker`). New `Authenticator`
+  trait (async, object-safe) turning an opaque token into a `Principal`
+  (stable id, `PrincipalKind` — `Anonymous`/`User`/`Service`/`Other` — and
+  free-form attributes); installed with `Broker::with_authenticator`. When set,
+  the first frame on every connection must be `AUTH` and be verified within
+  `BrokerConfig::auth_timeout` (default 10 s); tokens above
+  `max_auth_token_bytes` (default 16 KiB) are refused before being buffered.
+  The connection is bound to the principal for its lifetime and the broker
+  replies `AUTH_OK`. Failures get `AUTHENTICATION_FAILED` and the connection
+  is closed (QUIC application close code 1007). `ConnectionInfo` (connection
+  id, transport, remote address) is passed to authenticators and hooks.
+- **Hooks** (`quicmq-broker`). New `Hooks` trait with `on_connect`,
+  `on_disconnect`, `authorize_subscribe` and `authorize_publish`, installed
+  with `Broker::with_hooks`; `AllowAll` is the default. `on_connect` completes
+  before the client is acknowledged; `on_disconnect` fires exactly once per
+  connection however it ends. Denials return `NOT_AUTHORIZED` without closing
+  the connection. `REPLAY` is gated by `authorize_subscribe`, re-evaluated at
+  replay time.
+- **Per-topic delivery classes** (`quicmq-broker`). `DeliveryClass::Durable`
+  (default; previous behaviour) or `DeliveryClass::Ephemeral` (memory only,
+  never written to the WAL, bounded per-subscriber per-priority queue that
+  drops the oldest message when full). Resolved once per topic from
+  `BrokerConfig::delivery_classes` (`DeliveryClassRules`: ordered
+  `TopicPattern` rules plus a default) or a custom `DeliveryClassResolver`
+  (`Broker::with_delivery_class_resolver`). `REPLAY` on an ephemeral topic
+  returns `REPLAY_UNAVAILABLE`. Queue size: `ephemeral_queue_capacity`
+  (default 256).
+- **WebSocket listener** (`quicmq-broker`). `BrokerConfig::websocket:
+  Option<WebSocketConfig>` adds a second listener carrying the identical frame
+  protocol in binary WebSocket messages, sharing the connection handling with
+  QUIC so auth, hooks, delivery classes, rate limits and metrics behave the
+  same. `wss://` with the broker certificate by default; `WebSocketTls::Plain`
+  for deployments behind a TLS-terminating proxy. Bounded handshake, broker
+  pings and an idle timeout. `Broker::local_websocket_addr`. Binary flags
+  `--ws-addr` and `--ws-plain`.
+- **Client transport choice and auth token** (`quicmq-client`).
+  `ClientConfig::with_transport(Transport::Quic | Transport::WebSocket(..))`,
+  `with_auth_token`, `with_connect_timeout` (default 10 s);
+  `QuicMQClient::connect_with_fallback` tries configurations in order (stopping
+  at an authentication failure); `QuicMQClient::principal_id`. New
+  `ClientError::{AuthenticationFailed, Rejected, WebSocket, Timeout}`. CLI flags
+  `--transport quic|ws|ws-plain` and `--token`.
+- **In-process embedding** (`quicmq-broker`). `Broker::handle` returns a
+  cloneable `BrokerHandle` (available before `run`, so hooks can hold one) with
+  `publish`, `publish_typed` (returning a `PublishReceipt`), `subscribe`
+  (returning a `LocalSubscription`) and `delivery_class`. In-process calls are
+  trusted and bypass authentication, hooks and rate limits.
+- `quicmq-core`: `Frame::Auth` (0x09), `Frame::AuthOk` (0x0A); error codes
+  1007 `AuthenticationFailed`, 1008 `NotAuthorized`, 1009 `ReplayUnavailable`;
+  `TopicPattern` (single-segment `*` wildcard); `codec::read_frame_with_limit`
+  and `codec::decode_frame_from` (whole frames from a message buffer).
+- Metrics: `messages_dropped_total{topic,class}` (ephemeral evictions and the
+  existing drop-on-full of durable subscriber queues), `auth_failures_total{reason}`,
+  `authorization_denials_total{operation}`.
+- `async_trait` is re-exported from `quicmq-broker` for implementing its traits.
+
+### Changed
+- `Broker::run` now waits (up to 10 s) for connection handlers to finish their
+  teardown after shutdown is requested, so `on_disconnect` hooks have run when
+  it returns.
+- `QuicMQClient::connect` is bounded by the connect timeout.
+- `QuicMQClient::flush` returns `ConnectionClosed` if the connection ends
+  while it waits, instead of waiting forever.
+- The QUIC control writer briefly waits for the peer to acknowledge its final
+  frames before the connection is torn down, so a closing `ERROR` is not lost.
+- README protocol table now shows the `content_type` and `priority` bytes of
+  `PUBLISH`/`DELIVER` (protocol v2), which it previously omitted.
+
+### Breaking changes
+- `Frame`, `ErrorCode`, `BrokerError` and `ClientError` gained variants;
+  exhaustive `match`es on them must add arms. `BrokerConfig` gained fields
+  (construct it with `BrokerConfig::new`).
+- Older clients and brokers interoperate with this release as long as
+  authentication is not enabled; a broker with an authenticator requires
+  clients that send `AUTH`.
+
 ## [0.2.0] - 2026-06-18
 
 ### Added
@@ -80,5 +159,6 @@ Phase 1: core broker.
   `Subscriber` handle exposing `next()`.
 - `quicmq-cli`: `quicmq pub` and `quicmq sub` commands with an `--addr` flag.
 
+[Unreleased]: https://github.com/Awaiskhan404/quicmq/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/Awaiskhan404/quicmq/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Awaiskhan404/quicmq/releases/tag/v0.1.0
