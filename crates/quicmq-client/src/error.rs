@@ -21,6 +21,22 @@ pub enum ClientError {
     #[error("connection error: {0}")]
     Connection(#[from] quinn::ConnectionError),
 
+    /// The broker rejected the connection's authentication token (or the
+    /// token did not arrive in time). The message is the broker's reason.
+    #[error("authentication failed: {0}")]
+    AuthenticationFailed(String),
+
+    /// The broker answered the connection handshake with an error other than
+    /// an authentication failure — for example a broker that does not support
+    /// authentication at all.
+    #[error("broker rejected the connection ({code:?}): {message}")]
+    Rejected {
+        /// The error code the broker sent.
+        code: quicmq_core::ErrorCode,
+        /// The broker's description.
+        message: String,
+    },
+
     /// The WebSocket handshake or connection failed.
     #[error("websocket error: {0}")]
     WebSocket(String),

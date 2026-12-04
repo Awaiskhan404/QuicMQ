@@ -94,6 +94,9 @@ pub struct QuicMQClient {
     /// The writer is kept separately so a WebSocket close can still be sent.
     tasks: Vec<tokio::task::JoinHandle<()>>,
     writer: tokio::task::JoinHandle<()>,
+    /// The principal the broker bound this connection to, when the client
+    /// authenticated.
+    principal_id: Option<String>,
 }
 
 /// The shared channels every transport's reader and writer tasks are wired to.
@@ -134,13 +137,19 @@ impl Plumbing {
 impl QuicMQClient {
     /// Connects to the broker described by `config`.
     ///
-    /// Opens the QUIC connection, establishes the bidirectional stream, and
-    /// starts the background reader and writer tasks.
+    /// Opens the connection over the configured transport, establishes the
+    /// control channel, and starts the background reader and writer tasks.
+    /// When the config carries an auth token
+    /// ([`ClientConfig::with_auth_token`]), the token is sent first and this
+    /// returns only after the broker accepts it. The whole operation is bounded
+    /// by the config's connect timeout.
     ///
     /// # Errors
     ///
     /// Returns [`ClientError`] if the endpoint cannot be built, the connection
-    /// or handshake fails, or the stream cannot be opened.
+    /// or handshake fails, or the stream cannot be opened;
+    /// [`ClientError::AuthenticationFailed`] if the broker rejects the token;
+    /// [`ClientError::Timeout`] if the connect timeout elapses.
     ///
     /// # Examples
     ///
@@ -167,7 +176,10 @@ impl QuicMQClient {
     ///
     /// Intended for transport fallback: list a QUIC configuration first and a
     /// WebSocket one after it, so networks that block UDP still connect. Every
-    /// configuration gets its own connect timeout.
+    /// configuration gets its own connect timeout. A
+    /// [`ClientError::AuthenticationFailed`] stops the search immediately —
+    /// the broker rejected the credentials, which another transport would not
+    /// change.
     ///
     /// # Errors
     ///
@@ -195,6 +207,7 @@ impl QuicMQClient {
         for config in configs {
             match Self::connect(config).await {
                 Ok(client) => return Ok(client),
+                Err(e @ ClientError::AuthenticationFailed(_)) => return Err(e),
                 Err(e) => {
                     debug!(error = %e, "connect attempt failed; trying next configuration");
                     last = e;
@@ -220,7 +233,14 @@ impl QuicMQClient {
         let connection = connecting.await?;
 
         // A single bidi control stream carries every frame the client sends.
-        let (send, recv) = connection.open_bi().await?;
+        let (mut send, mut recv) = connection.open_bi().await?;
+
+        let principal_id = match config.auth_token() {
+            Some(token) => {
+                Some(quic_authenticate(&connection, &mut send, &mut recv, token.clone()).await?)
+            }
+            None => None,
+        };
 
         let plumbing = Plumbing::new();
         let reader = tokio::spawn(control_reader_task(recv, plumbing.inbound()));
@@ -250,6 +270,7 @@ impl QuicMQClient {
             pong,
             tasks: vec![reader, acceptor],
             writer,
+            principal_id,
         })
     }
 
@@ -258,7 +279,13 @@ impl QuicMQClient {
         config: ClientConfig,
         options: WebSocketOptions,
     ) -> Result<Self, ClientError> {
-        let ws = websocket::connect(&config, &options).await?;
+        let mut ws = websocket::connect(&config, &options).await?;
+        let principal_id = match config.auth_token() {
+            Some(token) => {
+                Some(websocket::authenticate(&mut ws, token.clone(), options.idle_timeout).await?)
+            }
+            None => None,
+        };
         let (sink, stream) = ws.split();
 
         let plumbing = Plumbing::new();
@@ -285,7 +312,14 @@ impl QuicMQClient {
             pong,
             tasks: vec![reader],
             writer,
+            principal_id,
         })
+    }
+
+    /// Returns the id of the principal the broker bound this connection to,
+    /// or `None` when the client connected without an auth token.
+    pub fn principal_id(&self) -> Option<&str> {
+        self.principal_id.as_deref()
     }
 
     /// Publishes `payload` to `topic` with the default content type
@@ -574,6 +608,62 @@ async fn writer_task(mut send: quinn::SendStream, mut out_rx: mpsc::Receiver<Fra
     let _ = send.finish();
 }
 
+/// Sends `AUTH` on a fresh QUIC control stream and waits for the broker's
+/// verdict.
+async fn quic_authenticate(
+    connection: &quinn::Connection,
+    send: &mut quinn::SendStream,
+    recv: &mut quinn::RecvStream,
+    token: Bytes,
+) -> Result<String, ClientError> {
+    write_frame(send, &Frame::Auth { token }).await?;
+    loop {
+        match read_frame(recv).await {
+            Ok(frame) => {
+                if let Some(verdict) = auth_verdict(frame) {
+                    return verdict;
+                }
+            }
+            // The broker may close the connection right behind its ERROR; if
+            // the close overtook the frame, recover the reason from it.
+            Err(e) => {
+                if let Some(quinn::ConnectionError::ApplicationClosed(close)) =
+                    connection.close_reason()
+                {
+                    if close.error_code
+                        == quinn::VarInt::from_u32(u32::from(
+                            quicmq_core::ErrorCode::AuthenticationFailed.as_u16(),
+                        ))
+                    {
+                        return Err(ClientError::AuthenticationFailed(
+                            String::from_utf8_lossy(&close.reason).into_owned(),
+                        ));
+                    }
+                }
+                return Err(match e {
+                    ProtocolError::UnexpectedEof => ClientError::ConnectionClosed,
+                    other => ClientError::Protocol(other),
+                });
+            }
+        }
+    }
+}
+
+/// Interprets a frame received while waiting for the authentication verdict.
+///
+/// Returns `None` for frames that are not a verdict, which the caller skips.
+pub(crate) fn auth_verdict(frame: Frame) -> Option<Result<String, ClientError>> {
+    match frame {
+        Frame::AuthOk { principal_id } => Some(Ok(principal_id)),
+        Frame::Error {
+            code: quicmq_core::ErrorCode::AuthenticationFailed,
+            message,
+        } => Some(Err(ClientError::AuthenticationFailed(message))),
+        Frame::Error { code, message } => Some(Err(ClientError::Rejected { code, message })),
+        _ => None,
+    }
+}
+
 /// The handles a reader task uses to act on inbound frames.
 struct Inbound {
     routes: Routes,
@@ -736,5 +826,52 @@ async fn route_delivery(
         if sender.try_send(message).is_err() {
             warn!(%topic, "subscriber channel full; dropping message");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use quicmq_core::ErrorCode;
+
+    use super::*;
+
+    #[test]
+    fn auth_ok_is_an_accepting_verdict() {
+        let verdict = auth_verdict(Frame::AuthOk {
+            principal_id: "p1".to_string(),
+        });
+        assert!(matches!(verdict, Some(Ok(ref id)) if id == "p1"));
+    }
+
+    #[test]
+    fn authentication_failed_error_is_a_rejecting_verdict() {
+        let verdict = auth_verdict(Frame::Error {
+            code: ErrorCode::AuthenticationFailed,
+            message: "bad token".to_string(),
+        });
+        assert!(
+            matches!(verdict, Some(Err(ClientError::AuthenticationFailed(ref m))) if m == "bad token")
+        );
+    }
+
+    #[test]
+    fn other_errors_are_reported_as_rejections_with_their_code() {
+        let verdict = auth_verdict(Frame::Error {
+            code: ErrorCode::UnknownFrameType,
+            message: "unknown".to_string(),
+        });
+        assert!(matches!(
+            verdict,
+            Some(Err(ClientError::Rejected {
+                code: ErrorCode::UnknownFrameType,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn non_verdict_frames_are_skipped() {
+        assert!(auth_verdict(Frame::Pong).is_none());
+        assert!(auth_verdict(Frame::Ping).is_none());
     }
 }

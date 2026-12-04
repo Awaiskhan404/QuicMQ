@@ -4,6 +4,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
+
 use quinn::crypto::rustls::QuicClientConfig;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -72,6 +74,17 @@ impl Default for WebSocketOptions {
     }
 }
 
+/// An opaque authentication token. Its `Debug` output is redacted so a
+/// logged [`ClientConfig`] never leaks credentials.
+#[derive(Clone, PartialEq, Eq)]
+struct AuthToken(Bytes);
+
+impl std::fmt::Debug for AuthToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AuthToken(<redacted {} bytes>)", self.0.len())
+    }
+}
+
 /// Configuration for a [`crate::QuicMQClient`].
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
@@ -87,6 +100,8 @@ pub struct ClientConfig {
     transport: Transport,
     /// Bound on the whole of `connect`.
     connect_timeout: Duration,
+    /// Credentials sent in an `AUTH` frame on connect, if any.
+    auth_token: Option<AuthToken>,
 }
 
 impl ClientConfig {
@@ -102,7 +117,26 @@ impl ClientConfig {
             accept_any_cert: false,
             transport: Transport::Quic,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            auth_token: None,
         }
+    }
+
+    /// Sets the token sent to the broker on connect.
+    ///
+    /// With a token set, [`connect`](crate::QuicMQClient::connect) sends it as
+    /// the connection's first frame (`AUTH`) and returns only once the broker
+    /// has accepted it, or fails with
+    /// [`ClientError::AuthenticationFailed`] if the broker rejects it. The
+    /// token is opaque to quicmq; its format is whatever the broker's
+    /// authenticator expects. It is never printed by `Debug`.
+    pub fn with_auth_token(mut self, token: impl Into<Bytes>) -> Self {
+        self.auth_token = Some(AuthToken(token.into()));
+        self
+    }
+
+    /// Returns the configured authentication token, if any.
+    pub fn auth_token(&self) -> Option<&Bytes> {
+        self.auth_token.as_ref().map(|t| &t.0)
     }
 
     /// Selects the transport. The default is [`Transport::Quic`].
@@ -247,5 +281,50 @@ impl ServerCertVerifier for AcceptAnyServerCert {
             SignatureScheme::RSA_PSS_SHA384,
             SignatureScheme::RSA_PSS_SHA512,
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> ClientConfig {
+        ClientConfig::new("127.0.0.1:4242".parse().expect("addr"))
+    }
+
+    #[test]
+    fn defaults_to_quic_without_a_token() {
+        let config = config();
+        assert_eq!(config.transport(), &Transport::Quic);
+        assert!(config.auth_token().is_none());
+        assert_eq!(config.connect_timeout(), DEFAULT_CONNECT_TIMEOUT);
+    }
+
+    #[test]
+    fn auth_token_is_stored_and_redacted_in_debug_output() {
+        let config = config().with_auth_token(Bytes::from_static(b"s3cret-token"));
+        assert_eq!(
+            config.auth_token(),
+            Some(&Bytes::from_static(b"s3cret-token"))
+        );
+        let debug = format!("{config:?}");
+        assert!(
+            !debug.contains("s3cret"),
+            "token leaked into Debug: {debug}"
+        );
+        assert!(debug.contains("redacted 12 bytes"));
+    }
+
+    #[test]
+    fn websocket_transport_defaults_to_tls_on_root_path() {
+        let config = config().with_transport(Transport::websocket());
+        match config.transport() {
+            Transport::WebSocket(options) => {
+                assert!(options.tls);
+                assert_eq!(options.path, "/");
+                assert_eq!(options.idle_timeout, DEFAULT_WEBSOCKET_IDLE_TIMEOUT);
+            }
+            other => panic!("expected WebSocket, got {other:?}"),
+        }
     }
 }

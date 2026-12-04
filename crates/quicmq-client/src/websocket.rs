@@ -131,6 +131,31 @@ fn protocol_config() -> WebSocketConfig {
         .max_frame_size(Some(max))
 }
 
+/// Sends `AUTH` as the first message and waits for the broker's verdict.
+pub(crate) async fn authenticate(
+    ws: &mut ClientWs,
+    token: Bytes,
+    idle_timeout: Duration,
+) -> Result<String, ClientError> {
+    ws.send(Message::Binary(encode_frame(&Frame::Auth { token })))
+        .await
+        .map_err(|e| ClientError::WebSocket(e.to_string()))?;
+    let mut reader = FrameReader::new(&mut *ws, idle_timeout);
+    loop {
+        match reader.next_frame().await {
+            Ok(frame) => {
+                if let Some(verdict) = crate::auth_verdict(frame) {
+                    return verdict;
+                }
+            }
+            Err(ProtocolError::UnexpectedEof) => return Err(ClientError::ConnectionClosed),
+            Err(ProtocolError::Io(e)) => return Err(ClientError::WebSocket(e.to_string())),
+            // A malformed frame is not a verdict; keep waiting.
+            Err(_) => {}
+        }
+    }
+}
+
 /// Decodes inbound frames from WebSocket messages, one at a time.
 pub(crate) struct FrameReader<S> {
     stream: S,
