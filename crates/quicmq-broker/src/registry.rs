@@ -1,18 +1,29 @@
 //! The topic registry, per-topic priority fan-out, and write-ahead logging.
+//!
+//! Each topic has a [`DeliveryClass`]. Durable topics log every message and
+//! feed subscribers through bounded per-priority channels (a full channel
+//! drops the *new* message for that subscriber, recoverable with `REPLAY`).
+//! Ephemeral topics skip the log and feed subscribers through an
+//! [`EphemeralQueue`] that drops the *oldest* message when full.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use dashmap::DashMap;
 use quicmq_core::{ContentType, Message, MessageId, MessageIdGenerator, Priority, TopicName};
 use quicmq_wal::{BatchConfig, WalConfig, WalError, WalReader, WalWriter};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 
+use crate::delivery::{DeliveryClass, DeliveryClassResolver, DeliveryClassRules};
 use crate::error::BrokerError;
+
+/// The default per-priority capacity of an ephemeral subscriber queue.
+pub const DEFAULT_EPHEMERAL_QUEUE_CAPACITY: usize = 256;
 
 /// A unique identifier for one subscriber slot within a topic.
 ///
@@ -42,26 +53,214 @@ struct PrioritySender {
 impl PrioritySender {
     /// Sends `message` on the channel matching its priority.
     ///
-    /// Returns `true` if the message was queued, `false` if the subscriber's
-    /// receiver has been dropped (disconnected) or its channel is full. A full
-    /// channel is treated as a non-delivery for this subscriber rather than
-    /// blocking the publisher's fan-out to other subscribers; the client can
-    /// recover the gap with `REPLAY`.
-    fn send(&self, message: Arc<Message>) -> bool {
+    /// A full channel is treated as a non-delivery for this subscriber
+    /// ([`Enqueued::Dropped`]) rather than blocking the publisher's fan-out to
+    /// other subscribers; the client can recover the gap with `REPLAY`.
+    fn send(&self, message: Arc<Message>) -> Enqueued {
+        use tokio::sync::mpsc::error::TrySendError;
+
         let channel = match message.priority {
             Priority::Critical => &self.critical,
             Priority::High => &self.high,
             Priority::Normal => &self.normal,
             Priority::Low => &self.low,
         };
-        channel.try_send(message).is_ok()
+        match channel.try_send(message) {
+            Ok(()) => Enqueued::Queued,
+            Err(TrySendError::Full(_)) => Enqueued::Dropped,
+            Err(TrySendError::Closed(_)) => Enqueued::Closed,
+        }
+    }
+}
+
+/// What happened when a message was offered to one subscriber.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Enqueued {
+    /// Queued for the subscriber.
+    Queued,
+    /// Queued, after evicting the subscriber's oldest queued message of the
+    /// same priority (ephemeral topics).
+    QueuedEvictingOldest,
+    /// Not queued: the subscriber's queue was full (durable topics).
+    Dropped,
+    /// Not queued: the subscriber is gone.
+    Closed,
+}
+
+/// Index of a priority level in a four-level array, highest first.
+fn priority_index(priority: Priority) -> usize {
+    match priority {
+        Priority::Critical => 0,
+        Priority::High => 1,
+        Priority::Normal => 2,
+        Priority::Low => 3,
+    }
+}
+
+/// A bounded, priority-ordered, drop-oldest queue feeding one ephemeral
+/// subscriber.
+///
+/// Each priority level holds at most `capacity` messages. Pushing onto a full
+/// level evicts that level's oldest message, so the publisher never waits and
+/// the subscriber always converges on the newest data. The single consumer
+/// pops the highest non-empty priority first, FIFO within a level.
+///
+/// The lock is a plain `std` mutex held only for O(1) deque operations, never
+/// across an await.
+pub(crate) struct EphemeralQueue {
+    state: std::sync::Mutex<EphemeralState>,
+    notify: Notify,
+    capacity: usize,
+}
+
+struct EphemeralState {
+    levels: [VecDeque<Arc<Message>>; 4],
+    closed: bool,
+}
+
+impl EphemeralQueue {
+    fn new(capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new(EphemeralState {
+                levels: Default::default(),
+                closed: false,
+            }),
+            notify: Notify::new(),
+            capacity: capacity.max(1),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, EphemeralState> {
+        // No code path panics while holding the lock, but recover rather than
+        // propagate a poison if one ever does.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Queues `message`, evicting the oldest message of its priority if that
+    /// level is full.
+    fn push(&self, message: Arc<Message>) -> Enqueued {
+        let outcome = {
+            let mut state = self.lock();
+            if state.closed {
+                return Enqueued::Closed;
+            }
+            let level = &mut state.levels[priority_index(message.priority)];
+            let evicted = if level.len() >= self.capacity {
+                level.pop_front();
+                true
+            } else {
+                false
+            };
+            level.push_back(message);
+            if evicted {
+                Enqueued::QueuedEvictingOldest
+            } else {
+                Enqueued::Queued
+            }
+        };
+        // `notify_one` stores a permit if the consumer is not waiting yet, so
+        // a push racing the consumer's empty check is never missed.
+        self.notify.notify_one();
+        outcome
+    }
+
+    /// Pops the highest-priority message, or reports empty / closed.
+    fn try_pop(&self) -> Result<Arc<Message>, bool> {
+        let mut state = self.lock();
+        for level in state.levels.iter_mut() {
+            if let Some(message) = level.pop_front() {
+                return Ok(message);
+            }
+        }
+        Err(state.closed)
+    }
+
+    /// Marks the queue closed: further pushes are refused, and the consumer
+    /// sees the end once it has drained what is queued.
+    fn close(&self) {
+        self.lock().closed = true;
+        self.notify.notify_one();
+    }
+
+    /// Returns the next message, waiting if the queue is empty; `None` once
+    /// the queue is closed and drained.
+    async fn pop(&self) -> Option<Arc<Message>> {
+        loop {
+            match self.try_pop() {
+                Ok(message) => return Some(message),
+                Err(true) => return None,
+                Err(false) => self.notify.notified().await,
+            }
+        }
+    }
+}
+
+/// The publishing side of an ephemeral subscriber. Dropping it (when the
+/// subscriber slot is removed) closes the queue.
+struct EphemeralSender(Arc<EphemeralQueue>);
+
+impl Drop for EphemeralSender {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// The consuming side of an ephemeral subscriber. Dropping it closes the
+/// queue so publishers stop counting this subscriber.
+pub(crate) struct EphemeralReceiver(Arc<EphemeralQueue>);
+
+impl Drop for EphemeralReceiver {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// How a publish reaches one subscriber.
+enum SubscriberSender {
+    Durable(PrioritySender),
+    Ephemeral(EphemeralSender),
+}
+
+impl SubscriberSender {
+    fn send(&self, message: Arc<Message>) -> Enqueued {
+        match self {
+            SubscriberSender::Durable(sender) => sender.send(message),
+            SubscriberSender::Ephemeral(sender) => sender.0.push(message),
+        }
+    }
+}
+
+/// The receiving side of one subscription, whatever the topic's class.
+pub(crate) enum SubscriberReceiver {
+    /// A durable topic's four priority channels.
+    Durable(PriorityReceiver),
+    /// An ephemeral topic's drop-oldest queue.
+    Ephemeral(EphemeralReceiver),
+}
+
+impl From<PriorityReceiver> for SubscriberReceiver {
+    fn from(receiver: PriorityReceiver) -> Self {
+        SubscriberReceiver::Durable(receiver)
+    }
+}
+
+impl SubscriberReceiver {
+    /// Returns the next message in strict priority order (Critical, High,
+    /// Normal, Low; FIFO within a level), waiting if none is queued. Returns
+    /// `None` once the subscription has ended and everything queued has been
+    /// drained. Cancel-safe.
+    pub(crate) async fn recv(&mut self) -> Option<Arc<Message>> {
+        match self {
+            SubscriberReceiver::Durable(receiver) => receiver.recv().await,
+            SubscriberReceiver::Ephemeral(receiver) => receiver.0.pop().await,
+        }
     }
 }
 
 /// The receiving half of a subscriber's four priority channels.
 ///
-/// Handed to the connection's forwarder task, which drains the channels in
-/// strict priority order: Critical first, then High, Normal, Low.
+/// Drained by [`PriorityReceiver::recv`] in strict priority order: Critical
+/// first, then High, Normal, Low.
 pub struct PriorityReceiver {
     /// Critical-priority deliveries. Drained before all others.
     pub critical: mpsc::Receiver<Arc<Message>>,
@@ -73,6 +272,73 @@ pub struct PriorityReceiver {
     pub low: mpsc::Receiver<Arc<Message>>,
 }
 
+impl PriorityReceiver {
+    /// Returns the next message, highest priority first; `None` once every
+    /// channel is closed and drained.
+    ///
+    /// Ordering is enforced two ways. First, before blocking, every channel is
+    /// checked non-blocking from Critical down, so a queued higher-priority
+    /// message is never overtaken by a lower one. Second, the blocking
+    /// `select!` is `biased`: when several channels wake together, Critical
+    /// wins over High over Normal over Low. A `None` from one closed channel is
+    /// ignored and the loop re-drains; the end is reported only once *every*
+    /// channel is closed, so lower-priority leftovers are never lost. (All
+    /// four senders live in one slot and are dropped together.)
+    pub async fn recv(&mut self) -> Option<Arc<Message>> {
+        loop {
+            match self.try_recv_in_priority_order() {
+                TryDrain::Message(message) => return Some(message),
+                TryDrain::AllClosed => return None,
+                TryDrain::Empty => {}
+            }
+            let woken = tokio::select! {
+                biased;
+                m = self.critical.recv() => m,
+                m = self.high.recv() => m,
+                m = self.normal.recv() => m,
+                m = self.low.recv() => m,
+            };
+            if let Some(message) = woken {
+                return Some(message);
+            }
+        }
+    }
+
+    /// Tries to dequeue one message, checking Critical, then High, Normal, Low.
+    fn try_recv_in_priority_order(&mut self) -> TryDrain {
+        use tokio::sync::mpsc::error::TryRecvError;
+
+        let mut all_closed = true;
+        for channel in [
+            &mut self.critical,
+            &mut self.high,
+            &mut self.normal,
+            &mut self.low,
+        ] {
+            match channel.try_recv() {
+                Ok(message) => return TryDrain::Message(message),
+                Err(TryRecvError::Empty) => all_closed = false,
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        if all_closed {
+            TryDrain::AllClosed
+        } else {
+            TryDrain::Empty
+        }
+    }
+}
+
+/// The outcome of one non-blocking priority drain attempt.
+enum TryDrain {
+    /// A message was dequeued from the highest non-empty channel.
+    Message(Arc<Message>),
+    /// No channel had a message ready, but at least one is still open.
+    Empty,
+    /// Every channel is closed and drained: the subscriber is gone.
+    AllClosed,
+}
+
 /// Per-subscriber state held inside a [`Topic`].
 ///
 /// Bundles the subscriber's priority channels with the highest message id it has
@@ -81,29 +347,33 @@ pub struct PriorityReceiver {
 /// explicitly by sending `REPLAY` with its last ack, so it is recorded for
 /// observability and the Phase 3 redelivery path.
 struct SubscriberSlot {
-    sender: PrioritySender,
+    sender: SubscriberSender,
     last_acked: Option<MessageId>,
 }
 
-/// One topic's per-subscriber priority channels, write-ahead log, and ack state.
+/// One topic's per-subscriber queues, write-ahead log, and ack state.
 ///
+/// - `class` is fixed when the topic is created.
 /// - `subscribers` holds one [`SubscriberSlot`] per active subscriber, keyed by
 ///   [`SubscriberId`]. A [`DashMap`] gives sharded locking so fan-out to one
 ///   subscriber does not contend with subscribe/unsubscribe of another.
-/// - `wal` is the topic's durable log, behind a [`Mutex`] because
-///   [`WalWriter::append`] is shared across the connection tasks that publish to
-///   this topic.
+/// - `wal` is the topic's durable log — `None` for ephemeral topics — behind a
+///   [`Mutex`] because [`WalWriter::append`] is shared across the connection
+///   tasks that publish to this topic.
 struct Topic {
+    class: DeliveryClass,
     subscribers: DashMap<SubscriberId, SubscriberSlot>,
-    wal: Mutex<WalWriter>,
+    wal: Option<Mutex<WalWriter>>,
 }
 
 /// A live subscription handle returned by [`Registry::subscribe`].
-pub struct Subscription {
+pub(crate) struct Subscription {
     /// Identifies this subscriber's slot for later `ACK` updates and teardown.
     pub id: SubscriberId,
-    /// The four priority-ordered receivers this subscriber drains.
-    pub receiver: PriorityReceiver,
+    /// The topic's delivery class.
+    pub class: DeliveryClass,
+    /// The priority-ordered queue this subscriber drains.
+    pub receiver: SubscriberReceiver,
 }
 
 /// The broker's registry of topics.
@@ -128,6 +398,10 @@ pub struct Registry {
     cancel: CancellationToken,
     /// Source of unique [`SubscriberId`]s across all topics.
     next_subscriber_id: AtomicU64,
+    /// Decides each new topic's delivery class.
+    resolver: RwLock<Arc<dyn DeliveryClassResolver>>,
+    /// Per-priority capacity of each ephemeral subscriber queue.
+    ephemeral_capacity: usize,
 }
 
 impl Registry {
@@ -157,7 +431,43 @@ impl Registry {
             batch,
             cancel,
             next_subscriber_id: AtomicU64::new(0),
+            resolver: RwLock::new(Arc::new(DeliveryClassRules::default())),
+            ephemeral_capacity: DEFAULT_EPHEMERAL_QUEUE_CAPACITY,
         }
+    }
+
+    /// Sets the per-priority capacity of ephemeral subscriber queues.
+    pub fn with_ephemeral_capacity(mut self, capacity: usize) -> Self {
+        self.ephemeral_capacity = capacity.max(1);
+        self
+    }
+
+    /// Replaces the delivery-class resolver.
+    ///
+    /// Topics the registry has already created keep their class; only topics
+    /// first seen afterwards use the new resolver.
+    pub fn set_resolver(&self, resolver: Arc<dyn DeliveryClassResolver>) {
+        *self
+            .resolver
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = resolver;
+    }
+
+    /// Returns `topic`'s delivery class: the class it was created with if the
+    /// registry already has it, otherwise what the resolver would assign now.
+    /// Never creates the topic.
+    pub fn delivery_class(&self, topic: &TopicName) -> DeliveryClass {
+        match self.topics.get(topic) {
+            Some(existing) => existing.class,
+            None => self.resolve(topic),
+        }
+    }
+
+    fn resolve(&self, topic: &TopicName) -> DeliveryClass {
+        self.resolver
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .resolve(topic)
     }
 
     /// Scans every existing topic WAL under `wal_dir` and returns the message id
@@ -237,12 +547,18 @@ impl Registry {
             return Ok(Arc::clone(existing.value()));
         }
 
-        // Open the WAL writer outside the map lock; the writer is cheap to drop
-        // if we lose the insert race below.
-        let writer = self.open_wal(topic).await?;
+        // Ephemeral topics never touch the disk. For durable ones, open the
+        // WAL writer outside the map lock; it is cheap to drop if we lose the
+        // insert race below.
+        let class = self.resolve(topic);
+        let wal = match class {
+            DeliveryClass::Durable => Some(Mutex::new(self.open_wal(topic).await?)),
+            DeliveryClass::Ephemeral => None,
+        };
         let new_topic = Arc::new(Topic {
+            class,
             subscribers: DashMap::new(),
-            wal: Mutex::new(writer),
+            wal,
         });
 
         // `entry` closes the race where two callers create the same topic
@@ -257,44 +573,61 @@ impl Registry {
 
     /// Subscribes to `topic`, creating it if it does not yet exist.
     ///
-    /// Returns a [`Subscription`] whose [`PriorityReceiver`] yields every message
+    /// Returns a [`Subscription`] whose receiver yields every message
     /// published to the topic from this point forward, drained in priority order,
     /// plus a [`SubscriberId`] for `ACK` tracking and teardown.
     ///
     /// # Errors
     ///
     /// Returns [`BrokerError`] if the topic's WAL writer cannot be opened.
-    pub async fn subscribe(&self, topic: &TopicName) -> Result<Subscription, BrokerError> {
+    pub(crate) async fn subscribe(&self, topic: &TopicName) -> Result<Subscription, BrokerError> {
         let topic = self.topic(topic).await?;
         let id = SubscriberId(self.next_subscriber_id.fetch_add(1, Ordering::Relaxed));
 
-        let cap = self.priority_channel_capacity;
-        let (crit_tx, crit_rx) = mpsc::channel(cap);
-        let (high_tx, high_rx) = mpsc::channel(cap);
-        let (norm_tx, norm_rx) = mpsc::channel(cap);
-        let (low_tx, low_rx) = mpsc::channel(cap);
+        let (sender, receiver) = match topic.class {
+            DeliveryClass::Durable => {
+                // `mpsc::channel` rejects a zero capacity; treat 0 as 1.
+                let cap = self.priority_channel_capacity.max(1);
+                let (crit_tx, crit_rx) = mpsc::channel(cap);
+                let (high_tx, high_rx) = mpsc::channel(cap);
+                let (norm_tx, norm_rx) = mpsc::channel(cap);
+                let (low_tx, low_rx) = mpsc::channel(cap);
+                (
+                    SubscriberSender::Durable(PrioritySender {
+                        critical: crit_tx,
+                        high: high_tx,
+                        normal: norm_tx,
+                        low: low_tx,
+                    }),
+                    SubscriberReceiver::Durable(PriorityReceiver {
+                        critical: crit_rx,
+                        high: high_rx,
+                        normal: norm_rx,
+                        low: low_rx,
+                    }),
+                )
+            }
+            DeliveryClass::Ephemeral => {
+                let queue = EphemeralQueue::new(self.ephemeral_capacity);
+                (
+                    SubscriberSender::Ephemeral(EphemeralSender(Arc::clone(&queue))),
+                    SubscriberReceiver::Ephemeral(EphemeralReceiver(queue)),
+                )
+            }
+        };
 
         topic.subscribers.insert(
             id,
             SubscriberSlot {
-                sender: PrioritySender {
-                    critical: crit_tx,
-                    high: high_tx,
-                    normal: norm_tx,
-                    low: low_tx,
-                },
+                sender,
                 last_acked: None,
             },
         );
 
         Ok(Subscription {
             id,
-            receiver: PriorityReceiver {
-                critical: crit_rx,
-                high: high_rx,
-                normal: norm_rx,
-                low: low_rx,
-            },
+            class: topic.class,
+            receiver,
         })
     }
 
@@ -311,12 +644,13 @@ impl Registry {
 
     /// Publishes `payload` to `topic`, assigning a fresh message id.
     ///
-    /// The message is appended to the topic's write-ahead log and flushed
-    /// *before* it is fanned out to subscribers, so a delivered message is always
-    /// already durable. Each subscriber receives the message on the channel
-    /// matching its [`Priority`]. Returns the number of subscribers the message
-    /// was queued for; a topic with no subscribers yields `0` and the message is
-    /// still logged.
+    /// For a durable topic the message is appended to the topic's write-ahead
+    /// log and flushed *before* it is fanned out to subscribers, so a delivered
+    /// message is always already durable. An ephemeral topic skips the log.
+    /// Each subscriber receives the message on the queue matching its
+    /// [`Priority`]. Returns the message id and the number of subscribers the
+    /// message was queued for; a topic with no subscribers yields `0` (and a
+    /// durable message is still logged).
     ///
     /// # Errors
     ///
@@ -332,7 +666,7 @@ impl Registry {
         content_type: ContentType,
         priority: Priority,
         payload: Bytes,
-    ) -> Result<usize, BrokerError> {
+    ) -> Result<(MessageId, usize), BrokerError> {
         let started = std::time::Instant::now();
         let topic_entry = self.topic(&topic).await?;
         let id = self.id_generator.next_id();
@@ -351,23 +685,35 @@ impl Registry {
         // Durability first: append and flush before any subscriber sees it.
         // Critical messages fsync immediately; others go through the batch buffer
         // (when batching is enabled). The flush resolves the batched append.
-        {
-            let wal = topic_entry.wal.lock().await;
+        if let Some(wal) = &topic_entry.wal {
+            let wal = wal.lock().await;
             wal.append(&message).await?;
             wal.flush().await?;
         }
 
-        // Fan out: route to each subscriber's priority channel.
+        // Fan out: route to each subscriber's priority queue. Never waits: a
+        // full durable queue drops this message for that subscriber, a full
+        // ephemeral queue drops its oldest message instead.
         let mut delivered = 0usize;
+        let mut dropped = 0u64;
         for slot in topic_entry.subscribers.iter() {
-            if slot.sender.send(Arc::clone(&message)) {
-                delivered += 1;
+            match slot.sender.send(Arc::clone(&message)) {
+                Enqueued::Queued => delivered += 1,
+                Enqueued::QueuedEvictingOldest => {
+                    delivered += 1;
+                    dropped += 1;
+                }
+                Enqueued::Dropped => dropped += 1,
+                Enqueued::Closed => {}
             }
+        }
+        if dropped > 0 {
+            crate::metrics::messages_dropped(topic_name.as_str(), topic_entry.class, dropped);
         }
 
         crate::metrics::message_published(topic_name.as_str());
         crate::metrics::observe_publish_duration(topic_name.as_str(), started);
-        Ok(delivered)
+        Ok((id, delivered))
     }
 
     /// Records that `subscriber` on `topic` has acknowledged up to `msg_id`.
@@ -388,7 +734,7 @@ impl Registry {
     /// Opens a reader over `topic`'s write-ahead log for a `REPLAY` request.
     ///
     /// Returns `None` if the topic has never been published to (no WAL exists
-    /// yet), in which case there is nothing to replay.
+    /// yet) or is ephemeral, in which case there is nothing to replay.
     ///
     /// # Errors
     ///
@@ -397,6 +743,9 @@ impl Registry {
         &self,
         topic: &TopicName,
     ) -> Result<Option<WalReader>, WalError> {
+        if self.delivery_class(topic) == DeliveryClass::Ephemeral {
+            return Ok(None);
+        }
         let dir = self.topic_wal_dir(topic);
         if !dir_exists(&dir).await {
             return Ok(None);
@@ -445,7 +794,8 @@ mod tests {
         )
     }
 
-    /// Publishes with default content type and normal priority.
+    /// Publishes with default content type and normal priority, returning
+    /// the number of subscribers it was queued for.
     async fn publish(reg: &Registry, t: TopicName, payload: &'static [u8]) -> usize {
         reg.publish(
             t,
@@ -455,6 +805,16 @@ mod tests {
         )
         .await
         .expect("publish")
+        .1
+    }
+
+    /// The durable receiver behind a subscription (test topics default to
+    /// durable).
+    fn durable(sub: Subscription) -> (SubscriberId, PriorityReceiver) {
+        match sub.receiver {
+            SubscriberReceiver::Durable(rx) => (sub.id, rx),
+            SubscriberReceiver::Ephemeral(_) => panic!("expected a durable subscription"),
+        }
     }
 
     #[tokio::test]
@@ -469,11 +829,11 @@ mod tests {
     async fn subscriber_receives_published_message() {
         let dir = TempDir::new().expect("tempdir");
         let registry = registry(&dir);
-        let mut sub = registry.subscribe(&topic("orders")).await.expect("sub");
+        let (_, mut rx) = durable(registry.subscribe(&topic("orders")).await.expect("sub"));
         let delivered = publish(&registry, topic("orders"), b"hello").await;
         assert_eq!(delivered, 1);
 
-        let msg = sub.receiver.normal.recv().await.expect("message delivered");
+        let msg = rx.normal.recv().await.expect("message delivered");
         assert_eq!(msg.payload, Bytes::from_static(b"hello"));
         assert_eq!(msg.topic, topic("orders"));
     }
@@ -482,13 +842,13 @@ mod tests {
     async fn message_ids_are_monotonic_across_topics() {
         let dir = TempDir::new().expect("tempdir");
         let registry = registry(&dir);
-        let mut a = registry.subscribe(&topic("a")).await.expect("sub a");
-        let mut b = registry.subscribe(&topic("b")).await.expect("sub b");
+        let (_, mut a) = durable(registry.subscribe(&topic("a")).await.expect("sub a"));
+        let (_, mut b) = durable(registry.subscribe(&topic("b")).await.expect("sub b"));
         publish(&registry, topic("a"), b"1").await;
         publish(&registry, topic("b"), b"2").await;
 
-        let first = a.receiver.normal.recv().await.expect("a delivered").id;
-        let second = b.receiver.normal.recv().await.expect("b delivered").id;
+        let first = a.normal.recv().await.expect("a delivered").id;
+        let second = b.normal.recv().await.expect("b delivered").id;
         assert!(second.as_u64() > first.as_u64());
     }
 
@@ -496,7 +856,7 @@ mod tests {
     async fn critical_drains_before_normal_for_one_subscriber() {
         let dir = TempDir::new().expect("tempdir");
         let registry = registry(&dir);
-        let mut sub = registry.subscribe(&topic("t")).await.expect("sub");
+        let (_, mut rx) = durable(registry.subscribe(&topic("t")).await.expect("sub"));
 
         // Publish Normal first, then Critical: they land in different channels.
         registry
@@ -520,14 +880,9 @@ mod tests {
 
         // The critical channel has the critical message, independent of the
         // normal one — proving priority routing keeps them separable.
-        let crit = sub
-            .receiver
-            .critical
-            .recv()
-            .await
-            .expect("critical delivered");
+        let crit = rx.critical.recv().await.expect("critical delivered");
         assert_eq!(crit.payload, Bytes::from_static(b"c"));
-        let norm = sub.receiver.normal.recv().await.expect("normal delivered");
+        let norm = rx.normal.recv().await.expect("normal delivered");
         assert_eq!(norm.payload, Bytes::from_static(b"n"));
     }
 
@@ -535,7 +890,7 @@ mod tests {
     async fn content_type_is_preserved_on_delivery() {
         let dir = TempDir::new().expect("tempdir");
         let registry = registry(&dir);
-        let mut sub = registry.subscribe(&topic("t")).await.expect("sub");
+        let (_, mut rx) = durable(registry.subscribe(&topic("t")).await.expect("sub"));
         registry
             .publish(
                 topic("t"),
@@ -545,7 +900,7 @@ mod tests {
             )
             .await
             .expect("publish");
-        let msg = sub.receiver.normal.recv().await.expect("delivered");
+        let msg = rx.normal.recv().await.expect("delivered");
         assert_eq!(msg.content_type, ContentType::Cbor);
     }
 
@@ -563,6 +918,162 @@ mod tests {
         let t = registry.topics.get(&topic("orders")).expect("topic exists");
         let slot = t.subscribers.get(&sub.id).expect("slot exists");
         assert_eq!(slot.last_acked, Some(MessageId(9)));
+    }
+
+    /// A registry whose `eph.*` topics are ephemeral, with a tiny queue.
+    fn ephemeral_registry(dir: &TempDir, capacity: usize) -> Registry {
+        let registry = registry(dir).with_ephemeral_capacity(capacity);
+        registry.set_resolver(Arc::new(
+            DeliveryClassRules::new(DeliveryClass::Durable).with_rule(
+                quicmq_core::TopicPattern::new("eph.*").expect("pattern"),
+                DeliveryClass::Ephemeral,
+            ),
+        ));
+        registry
+    }
+
+    async fn publish_with(reg: &Registry, t: &str, priority: Priority, body: Vec<u8>) {
+        reg.publish(topic(t), ContentType::Raw, priority, Bytes::from(body))
+            .await
+            .expect("publish");
+    }
+
+    #[tokio::test]
+    async fn ephemeral_topic_never_touches_the_wal() {
+        let dir = TempDir::new().expect("tempdir");
+        let registry = ephemeral_registry(&dir, 4);
+        let mut sub = registry.subscribe(&topic("eph.a")).await.expect("sub");
+        assert_eq!(sub.class, DeliveryClass::Ephemeral);
+        let delivered = publish(&registry, topic("eph.a"), b"x").await;
+        assert_eq!(delivered, 1);
+        assert_eq!(
+            sub.receiver.recv().await.expect("delivered").payload,
+            Bytes::from_static(b"x")
+        );
+
+        assert!(!dir.path().join("eph.a").exists(), "no WAL directory");
+        assert!(registry
+            .open_replay_reader(&topic("eph.a"))
+            .await
+            .expect("no error")
+            .is_none());
+
+        // Durable topics are unaffected by the rule.
+        publish(&registry, topic("other"), b"y").await;
+        assert!(dir.path().join("other").exists());
+    }
+
+    #[tokio::test]
+    async fn ephemeral_queue_drops_oldest_when_full() {
+        let dir = TempDir::new().expect("tempdir");
+        let registry = ephemeral_registry(&dir, 4);
+        let mut sub = registry.subscribe(&topic("eph.a")).await.expect("sub");
+        for i in 0..10u8 {
+            publish_with(&registry, "eph.a", Priority::Normal, vec![i]).await;
+        }
+        let mut got = Vec::new();
+        for _ in 0..4 {
+            got.push(sub.receiver.recv().await.expect("message").payload[0]);
+        }
+        assert_eq!(got, vec![6, 7, 8, 9], "the newest four survive, in order");
+    }
+
+    #[tokio::test]
+    async fn ephemeral_queue_bounds_each_priority_separately_and_drains_highest_first() {
+        let dir = TempDir::new().expect("tempdir");
+        let registry = ephemeral_registry(&dir, 2);
+        let mut sub = registry.subscribe(&topic("eph.a")).await.expect("sub");
+        for i in 0..3u8 {
+            publish_with(&registry, "eph.a", Priority::Low, vec![b'l', i]).await;
+        }
+        publish_with(&registry, "eph.a", Priority::Critical, vec![b'c', 0]).await;
+
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            got.push(sub.receiver.recv().await.expect("message").payload.to_vec());
+        }
+        assert_eq!(got, vec![vec![b'c', 0], vec![b'l', 1], vec![b'l', 2]]);
+    }
+
+    #[tokio::test]
+    async fn stalled_ephemeral_subscriber_does_not_affect_another() {
+        let dir = TempDir::new().expect("tempdir");
+        let registry = ephemeral_registry(&dir, 2);
+        let _stalled = registry.subscribe(&topic("eph.a")).await.expect("sub");
+        let mut live = registry.subscribe(&topic("eph.a")).await.expect("sub");
+        for i in 0..100u8 {
+            publish_with(&registry, "eph.a", Priority::Normal, vec![i]).await;
+            assert_eq!(live.receiver.recv().await.expect("message").payload[0], i);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_ephemeral_receiver_is_not_counted_as_delivered() {
+        let dir = TempDir::new().expect("tempdir");
+        let registry = ephemeral_registry(&dir, 2);
+        let sub = registry.subscribe(&topic("eph.a")).await.expect("sub");
+        drop(sub);
+        assert_eq!(publish(&registry, topic("eph.a"), b"x").await, 0);
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_ends_an_ephemeral_subscription_after_draining() {
+        let dir = TempDir::new().expect("tempdir");
+        let registry = ephemeral_registry(&dir, 4);
+        let mut sub = registry.subscribe(&topic("eph.a")).await.expect("sub");
+        publish(&registry, topic("eph.a"), b"last").await;
+        registry.unsubscribe(&topic("eph.a"), sub.id);
+        assert_eq!(
+            sub.receiver.recv().await.expect("queued message").payload,
+            Bytes::from_static(b"last")
+        );
+        assert!(sub.receiver.recv().await.is_none(), "then the end");
+    }
+
+    #[tokio::test]
+    async fn delivery_class_is_fixed_at_topic_creation() {
+        let dir = TempDir::new().expect("tempdir");
+        let registry = ephemeral_registry(&dir, 4);
+        assert_eq!(
+            registry.delivery_class(&topic("eph.a")),
+            DeliveryClass::Ephemeral
+        );
+        assert!(
+            registry.topics.is_empty(),
+            "querying the class creates nothing"
+        );
+        let _sub = registry.subscribe(&topic("eph.a")).await.expect("sub");
+
+        // A new resolver affects only topics created afterwards.
+        registry.set_resolver(Arc::new(DeliveryClassRules::default()));
+        assert_eq!(
+            registry.delivery_class(&topic("eph.a")),
+            DeliveryClass::Ephemeral
+        );
+        assert_eq!(
+            registry.delivery_class(&topic("eph.b")),
+            DeliveryClass::Durable
+        );
+    }
+
+    #[tokio::test]
+    async fn full_durable_queue_drops_the_new_message() {
+        let dir = TempDir::new().expect("tempdir");
+        let registry = Registry::new(
+            1,
+            dir.path().to_path_buf(),
+            64 * 1024 * 1024,
+            None,
+            CancellationToken::new(),
+            0,
+        );
+        let (_, mut rx) = durable(registry.subscribe(&topic("d")).await.expect("sub"));
+        assert_eq!(publish(&registry, topic("d"), b"first").await, 1);
+        assert_eq!(publish(&registry, topic("d"), b"second").await, 0);
+        assert_eq!(
+            rx.recv().await.expect("message").payload,
+            Bytes::from_static(b"first")
+        );
     }
 
     #[tokio::test]

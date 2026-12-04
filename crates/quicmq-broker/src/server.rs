@@ -13,6 +13,7 @@ use tracing::{debug, info, warn};
 use crate::auth::Authenticator;
 use crate::config::{BrokerConfig, WebSocketTls};
 use crate::connection::{BrokerContext, ConnectionHandler};
+use crate::delivery::DeliveryClassResolver;
 use crate::error::BrokerError;
 use crate::hooks::{AllowAll, Hooks};
 use crate::registry::Registry;
@@ -97,14 +98,17 @@ impl Broker {
         // The registry's batched WAL writers attach to this token, so it must be
         // created before the registry rather than inline in the struct literal.
         let cancel = CancellationToken::new();
-        let registry = Arc::new(Registry::new(
+        let registry = Registry::new(
             config.priority_channel_capacity,
             config.wal_dir.clone(),
             config.max_segment_bytes,
             config.batch.clone(),
             cancel.clone(),
             start_id,
-        ));
+        )
+        .with_ephemeral_capacity(config.ephemeral_queue_capacity);
+        registry.set_resolver(Arc::new(config.delivery_classes.clone()));
+        let registry = Arc::new(registry);
         Ok(Self {
             endpoint,
             websocket,
@@ -115,6 +119,17 @@ impl Broker {
             authenticator: None,
             hooks: Arc::new(AllowAll),
         })
+    }
+
+    /// Decides each topic's [`DeliveryClass`](crate::DeliveryClass) with
+    /// `resolver` instead of [`BrokerConfig::delivery_classes`].
+    ///
+    /// A topic's class is resolved once, when the broker first sees the topic,
+    /// so install the resolver before [`run`](Self::run) and before any
+    /// in-process use of the broker.
+    pub fn with_delivery_class_resolver(self, resolver: Arc<dyn DeliveryClassResolver>) -> Self {
+        self.registry.set_resolver(resolver);
+        self
     }
 
     /// Installs lifecycle and authorization hooks for network connections,

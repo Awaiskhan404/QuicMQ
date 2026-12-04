@@ -6,6 +6,9 @@ use std::time::Duration;
 
 pub use quicmq_wal::BatchConfig;
 
+use crate::delivery::DeliveryClassRules;
+pub use crate::registry::DEFAULT_EPHEMERAL_QUEUE_CAPACITY;
+
 /// The default maximum payload size accepted by the broker: 1 MiB.
 pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 
@@ -177,6 +180,13 @@ pub struct BrokerConfig {
     /// is buffered, so an unauthenticated peer cannot make the broker allocate
     /// more than this.
     pub max_auth_token_bytes: usize,
+    /// Which topics are durable and which ephemeral. The default makes every
+    /// topic durable. An embedder can replace this with its own resolver via
+    /// [`Broker::with_delivery_class_resolver`](crate::Broker::with_delivery_class_resolver).
+    pub delivery_classes: DeliveryClassRules,
+    /// Per-subscriber, per-priority capacity of an ephemeral topic's queue.
+    /// When full, the oldest queued message of that priority is dropped.
+    pub ephemeral_queue_capacity: usize,
 }
 
 impl BrokerConfig {
@@ -198,6 +208,8 @@ impl BrokerConfig {
             websocket: None,
             auth_timeout: DEFAULT_AUTH_TIMEOUT,
             max_auth_token_bytes: DEFAULT_MAX_AUTH_TOKEN_BYTES,
+            delivery_classes: DeliveryClassRules::default(),
+            ephemeral_queue_capacity: DEFAULT_EPHEMERAL_QUEUE_CAPACITY,
         }
     }
 }

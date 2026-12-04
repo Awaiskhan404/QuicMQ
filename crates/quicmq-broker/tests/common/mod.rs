@@ -182,6 +182,8 @@ pub enum RawConn {
         connection: quinn::Connection,
         send: quinn::SendStream,
         recv: quinn::RecvStream,
+        /// The first subscription's delivery stream, once accepted.
+        delivery: Option<quinn::RecvStream>,
     },
     WebSocket(Box<RawWs>),
 }
@@ -203,6 +205,7 @@ impl RawConn {
                     connection,
                     send,
                     recv,
+                    delivery: None,
                 }
             }
             Wire::WebSocket => {
@@ -267,6 +270,37 @@ impl RawConn {
                 }
             },
         }
+    }
+
+    /// Returns the next `DELIVER` frame for this connection's (single)
+    /// subscription: over QUIC from the subscription's own stream, over
+    /// WebSocket from the shared socket (skipping other frames). `None` once
+    /// the connection has ended.
+    pub async fn next_delivery(&mut self) -> Option<Frame> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            match self {
+                RawConn::Quic {
+                    connection,
+                    delivery,
+                    ..
+                } => {
+                    if delivery.is_none() {
+                        *delivery = Some(connection.accept_uni().await.ok()?);
+                    }
+                    let stream = delivery.as_mut()?;
+                    read_frame(stream).await.ok()
+                }
+                RawConn::WebSocket(_) => loop {
+                    match self.next_frame_inner().await {
+                        Some(frame @ Frame::Deliver { .. }) => return Some(frame),
+                        Some(_) => continue,
+                        None => return None,
+                    }
+                },
+            }
+        })
+        .await
+        .expect("delivery before the deadline")
     }
 
     /// Waits until the broker has closed the connection, skipping any frames.

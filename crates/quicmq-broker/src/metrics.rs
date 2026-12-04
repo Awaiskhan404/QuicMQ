@@ -22,6 +22,7 @@
 //! | `wal_segment_count` | gauge | — |
 //! | `auth_failures_total` | counter | `reason` (`timeout`, `protocol`, `rejected`) |
 //! | `authorization_denials_total` | counter | `operation` (`subscribe`, `publish`, `replay`) |
+//! | `messages_dropped_total` | counter | `topic`, `class` (`durable`, `ephemeral`) |
 //!
 //! `wal_append_duration_seconds` and `wal_segment_count` are emitted by the
 //! `quicmq-wal` crate; the rest are emitted here.
@@ -79,6 +80,19 @@ pub fn observe_publish_duration(topic: &str, started: Instant) {
 /// (the authenticator refused the token).
 pub fn auth_failed(reason: &'static str) {
     metrics::counter!("auth_failures_total", "reason" => reason).increment(1);
+}
+
+/// Records `count` messages on `topic` dropped for subscribers whose queue
+/// was full: for a durable topic the new message was not queued (recoverable
+/// with `REPLAY`); for an ephemeral topic the oldest queued message was
+/// evicted to make room.
+pub fn messages_dropped(topic: &str, class: crate::delivery::DeliveryClass, count: u64) {
+    metrics::counter!(
+        "messages_dropped_total",
+        "topic" => topic.to_owned(),
+        "class" => class.as_str(),
+    )
+    .increment(count);
 }
 
 /// Records a hook denying `operation` (`subscribe`, `publish` or `replay`).
@@ -150,6 +164,10 @@ fn describe_metrics() {
     describe_counter!(
         "authorization_denials_total",
         "Operations refused by the authorization hooks, by operation"
+    );
+    describe_counter!(
+        "messages_dropped_total",
+        "Messages dropped for subscribers whose queue was full, by topic and delivery class"
     );
     describe_gauge!(
         "active_subscriptions",

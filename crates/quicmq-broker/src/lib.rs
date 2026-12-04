@@ -10,6 +10,7 @@
 mod auth;
 mod config;
 mod connection;
+mod delivery;
 mod error;
 mod hooks;
 mod metrics;
@@ -21,7 +22,13 @@ mod transport;
 mod websocket;
 
 pub use auth::{AuthError, Authenticator, ConnectionInfo, Principal, PrincipalKind};
-pub use config::{BrokerConfig, CertificateConfig, RateLimitConfig, WebSocketConfig, WebSocketTls};
+pub use config::{
+    BrokerConfig, CertificateConfig, RateLimitConfig, WebSocketConfig, WebSocketTls,
+    DEFAULT_EPHEMERAL_QUEUE_CAPACITY,
+};
+pub use delivery::{
+    DeliveryClass, DeliveryClassResolver, DeliveryClassRules, UnknownDeliveryClass,
+};
 
 /// Re-exported so embedders can implement the broker's async traits
 /// ([`Authenticator`], [`Hooks`]) without depending on `async-trait`

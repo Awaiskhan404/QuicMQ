@@ -42,10 +42,11 @@ use uuid::Uuid;
 
 use crate::auth::{Authenticator, ConnectionInfo, Principal};
 use crate::config::BrokerConfig;
+use crate::delivery::DeliveryClass;
 use crate::hooks::Hooks;
 use crate::metrics::{self as broker_metrics};
 use crate::rate_limit::PublishRateLimiter;
-use crate::registry::{Registry, SubscriberId};
+use crate::registry::{Registry, SubscriberId, SubscriberReceiver};
 use crate::transport::{
     delivery_writer_task, is_disconnect, quic_control_writer_task, ControlReader, DeliveryOpener,
     TransportKind,
@@ -57,6 +58,13 @@ use crate::transport::{
 /// producers (forwarder, replay) must wait, providing per-topic backpressure
 /// toward a slow client without affecting other topics.
 const DELIVERY_CAPACITY: usize = 256;
+
+/// Capacity of an ephemeral topic's delivery channel.
+///
+/// Deliberately small: an ephemeral subscriber's real buffer is its
+/// drop-oldest queue in the registry, and every slot here is a message that can
+/// no longer be superseded by a newer one when the client falls behind.
+const EPHEMERAL_DELIVERY_CAPACITY: usize = 8;
 
 /// Capacity of the control stream's outbound frame channel.
 const CONTROL_CAPACITY: usize = 256;
@@ -751,7 +759,11 @@ impl ConnectionHandler {
 
         // Dedicated sink for this topic's deliveries.
         let sink = deliveries.open().await?;
-        let (delivery_tx, delivery_rx) = mpsc::channel::<Frame>(DELIVERY_CAPACITY);
+        let capacity = match subscription.class {
+            DeliveryClass::Durable => DELIVERY_CAPACITY,
+            DeliveryClass::Ephemeral => EPHEMERAL_DELIVERY_CAPACITY,
+        };
+        let (delivery_tx, delivery_rx) = mpsc::channel::<Frame>(capacity);
         let writer = tokio::spawn(delivery_writer_task(
             sink,
             delivery_rx,
@@ -838,7 +850,7 @@ impl ConnectionHandler {
             .publish(topic, content_type, priority, payload)
             .await
         {
-            Ok(delivered) => debug!(delivered, "published"),
+            Ok((msg_id, delivered)) => debug!(%msg_id, delivered, "published"),
             Err(e) => {
                 // A WAL failure means we cannot guarantee durability; surface it
                 // rather than silently dropping or delivering a non-durable
@@ -907,6 +919,16 @@ impl ConnectionHandler {
             return Ok(());
         }
 
+        if self.ctx.registry.delivery_class(&topic) == DeliveryClass::Ephemeral {
+            let _ = out_tx
+                .send(Frame::Error {
+                    code: ErrorCode::ReplayUnavailable,
+                    message: format!("{topic} is an ephemeral topic and keeps no history"),
+                })
+                .await;
+            return Ok(());
+        }
+
         let reader = match self.ctx.registry.open_replay_reader(&topic).await {
             Ok(Some(reader)) => reader,
             // No WAL yet: nothing has ever been published, so nothing to replay.
@@ -936,95 +958,38 @@ impl ConnectionHandler {
     }
 }
 
-/// Drains a subscriber's four priority channels in strict priority order and
-/// forwards each message as a `DELIVER` frame onto the topic's delivery channel.
+/// Drains a subscriber's queue in strict priority order and forwards each
+/// message as a `DELIVER` frame onto the topic's delivery channel.
 ///
-/// Ordering is enforced two ways. First, before blocking, both the Critical and
-/// High channels are drained non-blocking so a queued higher-priority message is
-/// never overtaken by a lower one. Second, the blocking `select!` is `biased`:
-/// tokio evaluates its branches top-to-bottom instead of randomly, so when more
-/// than one channel is ready Critical wins over High over Normal over Low.
+/// Priority ordering is the receiver's job (see
+/// [`SubscriberReceiver::recv`]); this task only moves messages from the
+/// subscriber's queue to its delivery sink, so backpressure from a slow client
+/// stops here and never reaches the publisher.
 ///
 /// `connection_id` labels the `messages_delivered_total` counter as the
 /// `subscriber_id`, so deliveries are attributable to the connection that
 /// received them.
 async fn forwarder_task(
-    mut rx: crate::registry::PriorityReceiver,
+    mut rx: SubscriberReceiver,
     delivery_tx: mpsc::Sender<Frame>,
     connection_id: Uuid,
     cancel: CancellationToken,
 ) {
     loop {
-        // First, drain whatever is already queued, strictly highest-priority
-        // first. A lower-priority burst can never jump a queued Critical because
-        // every higher channel is checked before any lower one is touched.
-        match try_recv_in_priority_order(&mut rx) {
-            // A message was ready: forward it and re-check from the top.
-            TryDrain::Message(message) => {
+        let next = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            next = rx.recv() => next,
+        };
+        match next {
+            Some(message) => {
                 if !forward(&delivery_tx, message, connection_id).await {
                     return;
                 }
-                continue;
             }
-            // Every channel is closed and empty: the subscriber slot is gone.
-            TryDrain::AllClosed => return,
-            // Nothing ready right now, but at least one channel is still open.
-            TryDrain::Empty => {}
+            // The subscriber slot is gone and everything queued is drained.
+            None => return,
         }
-
-        // Block until any channel becomes ready, with priority bias so that if
-        // several wake together the highest wins. The message that wakes us is
-        // forwarded immediately; the next loop iteration re-drains in priority
-        // order. A `None` (a closed channel) is ignored — we loop back to the
-        // non-blocking drain, which only returns once *every* channel is closed,
-        // so one closed channel never ends the forwarder while lower-priority
-        // ones still hold messages.
-        let woken = tokio::select! {
-            biased;
-            m = rx.critical.recv() => m,
-            m = rx.high.recv() => m,
-            m = rx.normal.recv() => m,
-            m = rx.low.recv() => m,
-            _ = cancel.cancelled() => return,
-        };
-        if let Some(message) = woken {
-            if !forward(&delivery_tx, message, connection_id).await {
-                return;
-            }
-        }
-    }
-}
-
-/// The outcome of one non-blocking priority drain attempt.
-enum TryDrain {
-    /// A message was dequeued from the highest non-empty channel.
-    Message(Arc<Message>),
-    /// No channel had a message ready, but at least one is still open.
-    Empty,
-    /// Every channel is closed and drained: the subscriber is gone.
-    AllClosed,
-}
-
-/// Tries to dequeue one message, checking Critical, then High, Normal, Low.
-///
-/// Returns the first message found. If none is ready, returns [`TryDrain::Empty`]
-/// when any channel is still open, or [`TryDrain::AllClosed`] when all four are
-/// closed and empty.
-fn try_recv_in_priority_order(rx: &mut crate::registry::PriorityReceiver) -> TryDrain {
-    use tokio::sync::mpsc::error::TryRecvError;
-
-    let mut all_closed = true;
-    for channel in [&mut rx.critical, &mut rx.high, &mut rx.normal, &mut rx.low] {
-        match channel.try_recv() {
-            Ok(message) => return TryDrain::Message(message),
-            Err(TryRecvError::Empty) => all_closed = false,
-            Err(TryRecvError::Disconnected) => {}
-        }
-    }
-    if all_closed {
-        TryDrain::AllClosed
-    } else {
-        TryDrain::Empty
     }
 }
 
@@ -1241,7 +1206,7 @@ mod tests {
         let (delivery_tx, mut delivery_rx) = mpsc::channel::<Frame>(64);
         let cancel = CancellationToken::new();
         // The forwarder ends once every channel is closed and drained.
-        forwarder_task(rx, delivery_tx, Uuid::nil(), cancel).await;
+        forwarder_task(rx.into(), delivery_tx, Uuid::nil(), cancel).await;
         let mut out = Vec::new();
         while let Ok(frame) = delivery_rx.try_recv() {
             if let Frame::Deliver { payload, .. } = frame {
