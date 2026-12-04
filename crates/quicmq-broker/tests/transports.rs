@@ -24,6 +24,7 @@ both_transports! {
     rate_limit_applies => rate_limit_applies;
     flush_round_trips => flush_round_trips;
     subscriber_ends_on_broker_shutdown => subscriber_ends_on_broker_shutdown;
+    flush_fails_once_the_connection_ends => flush_fails_once_the_connection_ends;
 }
 
 async fn publish_and_subscribe(wire: Wire) {
@@ -188,6 +189,17 @@ async fn subscriber_ends_on_broker_shutdown(wire: Wire) {
         .await
         .expect("next() resolves rather than hanging");
     assert!(result.is_err(), "the subscription ends with the connection");
+}
+
+async fn flush_fails_once_the_connection_ends(wire: Wire) {
+    let broker = TestBroker::start().await;
+    let client = broker.connect(wire).await;
+    client.flush().await.expect("flush while connected");
+    broker.shutdown().await;
+    let result = tokio::time::timeout(Duration::from_secs(5), client.flush())
+        .await
+        .expect("flush resolves rather than waiting for a PONG forever");
+    assert!(result.is_err(), "flush on a closed connection must fail");
 }
 
 #[tokio::test]

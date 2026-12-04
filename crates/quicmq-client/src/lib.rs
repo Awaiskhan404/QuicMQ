@@ -90,6 +90,9 @@ pub struct QuicMQClient {
     /// Notified by the reader task each time a `PONG` arrives, so [`flush`]
     /// (Self::flush) can await the broker's acknowledgement of a `PING`.
     pong: Arc<Notify>,
+    /// Becomes `true` once the reader task sees the connection end, so a
+    /// pending [`flush`](Self::flush) fails instead of waiting forever.
+    closed: tokio::sync::watch::Receiver<bool>,
     /// Held so the background tasks are aborted when the client is dropped.
     /// The writer is kept separately so a WebSocket close can still be sent.
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -107,12 +110,15 @@ struct Plumbing {
     err_tx: mpsc::Sender<ProtocolErrorReport>,
     err_rx: mpsc::Receiver<ProtocolErrorReport>,
     pong: Arc<Notify>,
+    closed_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    closed_rx: tokio::sync::watch::Receiver<bool>,
 }
 
 impl Plumbing {
     fn new() -> Self {
         let (out_tx, out_rx) = mpsc::channel::<Frame>(OUTBOUND_CAPACITY);
         let (err_tx, err_rx) = mpsc::channel::<ProtocolErrorReport>(OUTBOUND_CAPACITY);
+        let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
         Self {
             routes: Arc::new(Mutex::new(HashMap::new())),
             out_tx,
@@ -120,6 +126,8 @@ impl Plumbing {
             err_tx,
             err_rx,
             pong: Arc::new(Notify::new()),
+            closed_tx: Arc::new(closed_tx),
+            closed_rx,
         }
     }
 
@@ -130,6 +138,7 @@ impl Plumbing {
             err_tx: self.err_tx.clone(),
             pong: Arc::clone(&self.pong),
             out_tx: self.out_tx.clone(),
+            closed: Arc::clone(&self.closed_tx),
         }
     }
 }
@@ -258,6 +267,7 @@ impl QuicMQClient {
             out_rx,
             err_rx,
             pong,
+            closed_rx,
             ..
         } = plumbing;
         let writer = tokio::spawn(writer_task(send, out_rx));
@@ -268,6 +278,7 @@ impl QuicMQClient {
             routes,
             error_rx: Mutex::new(err_rx),
             pong,
+            closed: closed_rx,
             tasks: vec![reader, acceptor],
             writer,
             principal_id,
@@ -299,6 +310,7 @@ impl QuicMQClient {
             out_rx,
             err_rx,
             pong,
+            closed_rx,
             ..
         } = plumbing;
         let close = Arc::new(Notify::new());
@@ -310,6 +322,7 @@ impl QuicMQClient {
             routes,
             error_rx: Mutex::new(err_rx),
             pong,
+            closed: closed_rx,
             tasks: vec![reader],
             writer,
             principal_id,
@@ -518,10 +531,15 @@ impl QuicMQClient {
             .send(Frame::Ping)
             .await
             .map_err(|_| ClientError::ConnectionClosed)?;
+        let mut closed = self.closed.clone();
         // `notify_one` in the reader stores a permit even if the PONG beats us
-        // here, so this await resolves rather than hanging.
-        self.pong.notified().await;
-        Ok(())
+        // here, so this await resolves rather than hanging. If the connection
+        // ends first, the reader flips `closed` and the flush fails instead.
+        tokio::select! {
+            biased;
+            _ = self.pong.notified() => Ok(()),
+            _ = closed.wait_for(|closed| *closed) => Err(ClientError::ConnectionClosed),
+        }
     }
 
     /// Returns the next protocol-level `ERROR` reported by the broker, if any.
@@ -670,6 +688,7 @@ struct Inbound {
     err_tx: mpsc::Sender<ProtocolErrorReport>,
     pong: Arc<Notify>,
     out_tx: mpsc::Sender<Frame>,
+    closed: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 impl Inbound {
@@ -713,6 +732,7 @@ impl Inbound {
     /// senders would survive.
     async fn connection_ended(&self) {
         self.routes.lock().await.clear();
+        self.closed.send_replace(true);
     }
 }
 
