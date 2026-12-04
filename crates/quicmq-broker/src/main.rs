@@ -1,19 +1,23 @@
 //! `quicmq-broker` — the standalone QUIC pub/sub broker server.
 //!
 //! ```text
-//! quicmq-broker [--addr 127.0.0.1:4242] [--cert path --key path] [--log-level info]
+//! quicmq-broker [--addr 127.0.0.1:4242] [--cert path --key path]
+//!               [--ws-addr 127.0.0.1:4243 [--ws-plain]] [--log-level info]
 //! ```
 //!
 //! With no `--cert`/`--key` the broker generates a self-signed certificate for
 //! local development. Provide both to serve a real certificate in production.
-//! The server runs until interrupted with Ctrl-C, then shuts down cleanly.
+//! `--ws-addr` adds a WebSocket listener (`wss://`, same certificate) carrying
+//! the same protocol; `--ws-plain` serves it as plain `ws://` for use behind a
+//! TLS-terminating proxy. The server runs until interrupted with Ctrl-C, then
+//! shuts down cleanly.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::Context;
 use clap::Parser;
-use quicmq_broker::{Broker, BrokerConfig, CertificateConfig};
+use quicmq_broker::{Broker, BrokerConfig, CertificateConfig, WebSocketConfig};
 
 /// Command-line arguments for the broker server.
 #[derive(Parser, Debug)]
@@ -30,6 +34,16 @@ struct Args {
     /// Path to a PEM private key. Requires `--cert`.
     #[arg(long, requires = "cert")]
     key: Option<PathBuf>,
+
+    /// Also listen for WebSocket clients on this address (`wss://` using the
+    /// broker certificate, unless `--ws-plain`).
+    #[arg(long)]
+    ws_addr: Option<SocketAddr>,
+
+    /// Serve the WebSocket listener as plain `ws://`. Only for deployments
+    /// where a proxy terminates TLS in front of the broker.
+    #[arg(long, requires = "ws_addr")]
+    ws_plain: bool,
 
     /// Log verbosity: error, warn, info, debug, or trace.
     #[arg(long, default_value = "info")]
@@ -89,6 +103,13 @@ fn build_config(args: &Args) -> anyhow::Result<BrokerConfig> {
         // No cert material: self-signed for local development.
         _ => CertificateConfig::SelfSigned,
     };
+    config.websocket = args.ws_addr.map(|addr| {
+        if args.ws_plain {
+            WebSocketConfig::plain(addr)
+        } else {
+            WebSocketConfig::new(addr)
+        }
+    });
     Ok(config)
 }
 
