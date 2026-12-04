@@ -14,6 +14,7 @@ use crate::auth::Authenticator;
 use crate::config::{BrokerConfig, WebSocketTls};
 use crate::connection::{BrokerContext, ConnectionHandler};
 use crate::error::BrokerError;
+use crate::hooks::{AllowAll, Hooks};
 use crate::registry::Registry;
 use crate::tls;
 use crate::websocket::WsListener;
@@ -38,6 +39,8 @@ pub struct Broker {
     /// Verifies each connection's token; `None` admits every connection as
     /// the anonymous principal.
     authenticator: Option<Arc<dyn Authenticator>>,
+    /// Lifecycle and authorization callbacks; [`AllowAll`] by default.
+    hooks: Arc<dyn Hooks>,
 }
 
 impl Broker {
@@ -110,7 +113,17 @@ impl Broker {
             cancel,
             tracker: TaskTracker::new(),
             authenticator: None,
+            hooks: Arc::new(AllowAll),
         })
+    }
+
+    /// Installs lifecycle and authorization hooks for network connections,
+    /// replacing the default [`AllowAll`]. Call before [`run`](Self::run).
+    ///
+    /// See [`Hooks`] for when each callback runs.
+    pub fn with_hooks(mut self, hooks: Arc<dyn Hooks>) -> Self {
+        self.hooks = hooks;
+        self
     }
 
     /// Requires every connection to authenticate with `authenticator`.
@@ -187,6 +200,7 @@ impl Broker {
             registry: Arc::clone(&self.registry),
             config: Arc::clone(&self.config),
             authenticator: self.authenticator.clone(),
+            hooks: Arc::clone(&self.hooks),
         });
 
         let websocket_task = match self.websocket.take() {

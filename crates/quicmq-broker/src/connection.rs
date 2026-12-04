@@ -42,6 +42,7 @@ use uuid::Uuid;
 
 use crate::auth::{Authenticator, ConnectionInfo, Principal};
 use crate::config::BrokerConfig;
+use crate::hooks::Hooks;
 use crate::metrics::{self as broker_metrics};
 use crate::rate_limit::PublishRateLimiter;
 use crate::registry::{Registry, SubscriberId};
@@ -73,6 +74,42 @@ pub(crate) struct BrokerContext {
     pub(crate) config: Arc<BrokerConfig>,
     /// When set, every connection must authenticate before anything else.
     pub(crate) authenticator: Option<Arc<dyn Authenticator>>,
+    /// Lifecycle and authorization callbacks.
+    pub(crate) hooks: Arc<dyn Hooks>,
+}
+
+/// Guarantees [`Hooks::on_disconnect`] runs exactly once for a connection that
+/// received [`Hooks::on_connect`].
+///
+/// Teardown calls [`fire`](Self::fire). If the connection's future is dropped
+/// before teardown runs — its task aborted, or the runtime shutting down — the
+/// `Drop` impl spawns the callback instead, when a runtime is still available.
+struct DisconnectGuard {
+    hooks: Arc<dyn Hooks>,
+    principal: Principal,
+    info: ConnectionInfo,
+    fired: bool,
+}
+
+impl DisconnectGuard {
+    async fn fire(mut self) {
+        self.fired = true;
+        self.hooks.on_disconnect(&self.principal, &self.info).await;
+    }
+}
+
+impl Drop for DisconnectGuard {
+    fn drop(&mut self) {
+        if self.fired {
+            return;
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let hooks = Arc::clone(&self.hooks);
+            let principal = self.principal.clone();
+            let info = self.info.clone();
+            runtime.spawn(async move { hooks.on_disconnect(&principal, &info).await });
+        }
+    }
 }
 
 /// The transport-specific pieces a connection is served over.
@@ -402,6 +439,18 @@ impl ConnectionHandler {
 
         let auth_acknowledged = authenticated.is_some();
         let principal = authenticated.unwrap_or_else(Principal::anonymous);
+
+        // The connection is now bound to its principal. Lifecycle hooks run
+        // before the client is acknowledged, so when `connect` returns on the
+        // client, `on_connect` has completed.
+        self.ctx.hooks.on_connect(&principal, &info).await;
+        let disconnect = DisconnectGuard {
+            hooks: Arc::clone(&self.ctx.hooks),
+            principal: principal.clone(),
+            info,
+            fired: false,
+        };
+
         if auth_acknowledged {
             let _ = out_tx
                 .send(Frame::AuthOk {
@@ -431,6 +480,7 @@ impl ConnectionHandler {
             sub.shutdown(&self.ctx.registry);
         }
         self.finish(out_tx, deliveries, writer).await;
+        disconnect.fire().await;
         result
     }
 
@@ -590,8 +640,14 @@ impl ConnectionHandler {
     ) -> Result<(), ConnError> {
         match frame {
             Frame::Subscribe { topic } => {
-                self.handle_subscribe(topic, out_tx, deliveries, &mut state.subscriptions)
-                    .await?;
+                self.handle_subscribe(
+                    topic,
+                    out_tx,
+                    deliveries,
+                    &state.principal,
+                    &mut state.subscriptions,
+                )
+                .await?;
             }
             Frame::Publish {
                 topic,
@@ -599,21 +655,14 @@ impl ConnectionHandler {
                 priority,
                 payload,
             } => {
-                self.handle_publish(
-                    topic,
-                    content_type,
-                    priority,
-                    payload,
-                    out_tx,
-                    &mut state.rate_limiter,
-                )
-                .await?;
+                self.handle_publish(topic, content_type, priority, payload, out_tx, state)
+                    .await?;
             }
             Frame::Ack { msg_id } => {
                 self.handle_ack(msg_id, &state.subscriptions);
             }
             Frame::Replay { topic, from } => {
-                self.handle_replay(topic, from, out_tx, &state.subscriptions)
+                self.handle_replay(topic, from, out_tx, &state.principal, &state.subscriptions)
                     .await?;
             }
             // An application-level keepalive: reply with a PONG on the control
@@ -669,6 +718,7 @@ impl ConnectionHandler {
         topic: TopicName,
         out_tx: &mpsc::Sender<Frame>,
         deliveries: &DeliveryOpener,
+        principal: &Principal,
         subscriptions: &mut HashMap<TopicName, Subscription>,
     ) -> Result<(), ConnError> {
         debug!("subscribe");
@@ -677,6 +727,11 @@ impl ConnectionHandler {
         // subscription's stream already carries every message.
         if subscriptions.contains_key(&topic) {
             debug!("already subscribed on this connection; ignoring");
+            return Ok(());
+        }
+
+        if let Err(denied) = self.ctx.hooks.authorize_subscribe(principal, &topic).await {
+            deny(out_tx, "subscribe", &topic, &denied).await;
             return Ok(());
         }
 
@@ -735,11 +790,11 @@ impl ConnectionHandler {
         priority: quicmq_core::Priority,
         payload: bytes::Bytes,
         out_tx: &mpsc::Sender<Frame>,
-        rate_limiter: &mut Option<PublishRateLimiter>,
+        state: &mut ConnState,
     ) -> Result<(), ConnError> {
         // Rate limit first, before any work: a throttled publish should cost the
         // broker nothing beyond the rejection.
-        if let Some(limiter) = rate_limiter.as_mut() {
+        if let Some(limiter) = state.rate_limiter.as_mut() {
             if !acquire_publish_permit(limiter).await {
                 warn!(%topic, "publish rejected: rate limit exceeded");
                 let _ = out_tx
@@ -764,6 +819,16 @@ impl ConnectionHandler {
                     ),
                 })
                 .await;
+            return Ok(());
+        }
+
+        if let Err(denied) = self
+            .ctx
+            .hooks
+            .authorize_publish(&state.principal, &topic)
+            .await
+        {
+            deny(out_tx, "publish", &topic, &denied).await;
             return Ok(());
         }
 
@@ -809,7 +874,7 @@ impl ConnectionHandler {
     /// topic's dedicated delivery stream.
     #[tracing::instrument(
         name = "topic::replay",
-        skip(self, out_tx, subscriptions),
+        skip(self, out_tx, principal, subscriptions),
         fields(topic = %topic, from_id = from.as_u64())
     )]
     async fn handle_replay(
@@ -817,6 +882,7 @@ impl ConnectionHandler {
         topic: TopicName,
         from: MessageId,
         out_tx: &mpsc::Sender<Frame>,
+        principal: &Principal,
         subscriptions: &HashMap<TopicName, Subscription>,
     ) -> Result<(), ConnError> {
         debug!("replay requested");
@@ -832,6 +898,14 @@ impl ConnectionHandler {
                 .await;
             return Ok(());
         };
+
+        // Replay exposes exactly what a subscription would, so it is gated by
+        // the same check — re-evaluated now, since policy may have changed
+        // since the SUBSCRIBE.
+        if let Err(denied) = self.ctx.hooks.authorize_subscribe(principal, &topic).await {
+            deny(out_tx, "replay", &topic, &denied).await;
+            return Ok(());
+        }
 
         let reader = match self.ctx.registry.open_replay_reader(&topic).await {
             Ok(Some(reader)) => reader,
@@ -1041,6 +1115,23 @@ async fn acquire_publish_permit(limiter: &mut PublishRateLimiter) -> bool {
     }
     tokio::task::yield_now().await;
     limiter.try_acquire().await
+}
+
+/// Reports an authorization denial to the client and records it.
+async fn deny(
+    out_tx: &mpsc::Sender<Frame>,
+    operation: &'static str,
+    topic: &TopicName,
+    denied: &crate::hooks::Denied,
+) {
+    debug!(operation, %topic, reason = denied.reason(), "not authorized");
+    broker_metrics::authorization_denied(operation);
+    let _ = out_tx
+        .send(Frame::Error {
+            code: ErrorCode::NotAuthorized,
+            message: format!("{operation} on {topic} not authorized: {}", denied.reason()),
+        })
+        .await;
 }
 
 /// Records a failed authentication and builds the rejection.

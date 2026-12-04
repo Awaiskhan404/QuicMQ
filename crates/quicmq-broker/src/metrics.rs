@@ -21,6 +21,7 @@
 //! | `wal_append_duration_seconds` | histogram | — |
 //! | `wal_segment_count` | gauge | — |
 //! | `auth_failures_total` | counter | `reason` (`timeout`, `protocol`, `rejected`) |
+//! | `authorization_denials_total` | counter | `operation` (`subscribe`, `publish`, `replay`) |
 //!
 //! `wal_append_duration_seconds` and `wal_segment_count` are emitted by the
 //! `quicmq-wal` crate; the rest are emitted here.
@@ -78,6 +79,11 @@ pub fn observe_publish_duration(topic: &str, started: Instant) {
 /// (the authenticator refused the token).
 pub fn auth_failed(reason: &'static str) {
     metrics::counter!("auth_failures_total", "reason" => reason).increment(1);
+}
+
+/// Records a hook denying `operation` (`subscribe`, `publish` or `replay`).
+pub fn authorization_denied(operation: &'static str) {
+    metrics::counter!("authorization_denials_total", "operation" => operation).increment(1);
 }
 
 /// Increments the active-connections gauge as a connection begins serving.
@@ -140,6 +146,10 @@ fn describe_metrics() {
     describe_counter!(
         "auth_failures_total",
         "Connections that failed authentication, by reason"
+    );
+    describe_counter!(
+        "authorization_denials_total",
+        "Operations refused by the authorization hooks, by operation"
     );
     describe_gauge!(
         "active_subscriptions",

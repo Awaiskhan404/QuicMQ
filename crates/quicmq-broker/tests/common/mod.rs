@@ -354,3 +354,25 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAny {
         ]
     }
 }
+
+/// Reads every message persisted for `topic` under `wal_root`, in order;
+/// empty when the topic has no WAL directory at all.
+pub async fn wal_entries(wal_root: &std::path::Path, topic: &str) -> Vec<Message> {
+    let dir = wal_root.join(topic);
+    if !dir.exists() {
+        return Vec::new();
+    }
+    let mut reader = quicmq_wal::WalReader::open(&dir)
+        .await
+        .expect("wal reader opens");
+    let stream = reader
+        .read_from(quicmq_core::MessageId(0))
+        .await
+        .expect("wal stream");
+    futures::pin_mut!(stream);
+    let mut out = Vec::new();
+    while let Some(item) = stream.next().await {
+        out.push(item.expect("wal entry reads cleanly"));
+    }
+    out
+}

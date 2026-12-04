@@ -11,6 +11,7 @@ mod auth;
 mod config;
 mod connection;
 mod error;
+mod hooks;
 mod metrics;
 mod rate_limit;
 mod registry;
@@ -23,8 +24,10 @@ pub use auth::{AuthError, Authenticator, ConnectionInfo, Principal, PrincipalKin
 pub use config::{BrokerConfig, CertificateConfig, RateLimitConfig, WebSocketConfig, WebSocketTls};
 
 /// Re-exported so embedders can implement the broker's async traits
-/// ([`Authenticator`]) without depending on `async-trait` themselves.
+/// ([`Authenticator`], [`Hooks`]) without depending on `async-trait`
+/// themselves.
 pub use async_trait::async_trait;
 pub use error::BrokerError;
+pub use hooks::{AllowAll, Denied, Hooks};
 pub use server::Broker;
 pub use transport::TransportKind;
