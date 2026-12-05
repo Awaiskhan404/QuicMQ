@@ -47,6 +47,7 @@ use tokio::sync::{mpsc, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
+use crate::config::MetricLabels;
 use crate::delivery::{DeliveryClass, DeliveryClassResolver, DeliveryClassRules};
 use crate::error::BrokerError;
 use crate::fanout::SharedMessage;
@@ -550,6 +551,8 @@ pub struct Registry {
     /// so a topic being deleted is never re-created over its WAL directory
     /// while that directory is being removed.
     lifecycle: Vec<Mutex<()>>,
+    /// Which labels the broker's metrics carry.
+    metric_labels: MetricLabels,
 }
 
 impl Registry {
@@ -582,7 +585,19 @@ impl Registry {
             resolver: RwLock::new(Arc::new(DeliveryClassRules::default())),
             ephemeral_capacity: DEFAULT_EPHEMERAL_QUEUE_CAPACITY,
             lifecycle: (0..LIFECYCLE_STRIPES).map(|_| Mutex::new(())).collect(),
+            metric_labels: MetricLabels::default(),
         }
+    }
+
+    /// Sets which labels the broker's metrics carry.
+    pub fn with_metric_labels(mut self, labels: MetricLabels) -> Self {
+        self.metric_labels = labels;
+        self
+    }
+
+    /// Which labels the broker's metrics carry.
+    pub(crate) fn metric_labels(&self) -> &MetricLabels {
+        &self.metric_labels
     }
 
     /// Sets the per-priority capacity of ephemeral subscriber queues.
@@ -977,11 +992,20 @@ impl Registry {
             }
             drop(state);
             if dropped > 0 {
-                crate::metrics::messages_dropped(topic_name.as_str(), topic_entry.class, dropped);
+                crate::metrics::messages_dropped(
+                    &self.metric_labels,
+                    topic_name.as_str(),
+                    topic_entry.class,
+                    dropped,
+                );
             }
 
-            crate::metrics::message_published(topic_name.as_str());
-            crate::metrics::observe_publish_duration(topic_name.as_str(), started);
+            crate::metrics::message_published(&self.metric_labels, topic_name.as_str());
+            crate::metrics::observe_publish_duration(
+                &self.metric_labels,
+                topic_name.as_str(),
+                started,
+            );
             return Ok((id, delivered));
         }
     }

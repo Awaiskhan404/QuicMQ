@@ -116,7 +116,8 @@ impl Broker {
             cancel.clone(),
             start_id,
         )
-        .with_ephemeral_capacity(config.ephemeral_queue_capacity);
+        .with_ephemeral_capacity(config.ephemeral_queue_capacity)
+        .with_metric_labels(config.metric_labels.clone());
         registry.set_resolver(Arc::new(config.delivery_classes.clone()));
         let registry = Arc::new(registry);
         let publish_limits = Arc::new(PublishLimiter::new(config.publish_limits.clone()));

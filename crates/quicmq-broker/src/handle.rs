@@ -214,8 +214,9 @@ impl BrokerHandle {
             return Err(BrokerError::ShutDown);
         }
         let subscription = self.registry.subscribe(&topic, mode).await?;
-        crate::metrics::subscription_opened(topic.as_str());
-        let delivered = crate::metrics::delivered_counter(topic.as_str(), Uuid::new_v4());
+        let labels = self.registry.metric_labels();
+        crate::metrics::subscription_opened(labels, topic.as_str());
+        let delivered = crate::metrics::delivered_counter(labels, topic.as_str(), Uuid::new_v4());
         let id = subscription.id;
         let class = subscription.class;
         let cursor = Cursor::new(
@@ -478,6 +479,6 @@ impl LocalSubscription {
 impl Drop for LocalSubscription {
     fn drop(&mut self) {
         self.registry.unsubscribe(&self.topic, self.id);
-        crate::metrics::subscription_closed(self.topic.as_str());
+        crate::metrics::subscription_closed(self.registry.metric_labels(), self.topic.as_str());
     }
 }

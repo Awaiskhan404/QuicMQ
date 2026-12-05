@@ -168,6 +168,59 @@ impl PublishLimit {
     }
 }
 
+/// How topic names appear in metric labels.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TopicLabels {
+    /// The topic name (the default). With topics per user or per session,
+    /// the number of series grows without bound.
+    #[default]
+    Full,
+    /// The text of the first pattern that matches the topic (for example
+    /// `user.*.inbox`), or `other` when none does: one series per pattern.
+    Grouped(Vec<quicmq_core::TopicPattern>),
+    /// No topic label at all: one series per metric.
+    Omitted,
+}
+
+/// Which labels the broker's metrics carry; see [`BrokerConfig::metric_labels`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MetricLabels {
+    /// The `topic` label of `messages_published_total`,
+    /// `messages_delivered_total`, `publish_duration_seconds`,
+    /// `active_subscriptions` and `messages_dropped_total`.
+    pub topics: TopicLabels,
+    /// Whether `messages_delivered_total` carries the `subscriber_id`
+    /// (connection id) label. Each connection adds series, so turn it off
+    /// for many connections.
+    pub connection_ids: bool,
+}
+
+impl Default for MetricLabels {
+    fn default() -> Self {
+        Self {
+            topics: TopicLabels::Full,
+            connection_ids: true,
+        }
+    }
+}
+
+impl MetricLabels {
+    /// Topic labels as `topics`, connection ids as `connection_ids`.
+    pub fn new(topics: TopicLabels, connection_ids: bool) -> Self {
+        Self {
+            topics,
+            connection_ids,
+        }
+    }
+
+    /// Bounded labels: topics grouped by `patterns`, no connection ids.
+    pub fn bounded(patterns: Vec<quicmq_core::TopicPattern>) -> Self {
+        Self::new(TopicLabels::Grouped(patterns), false)
+    }
+}
+
 /// The default time a connection has to authenticate when the broker has an
 /// authenticator: from accept to a verified `AUTH` frame.
 pub const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -274,6 +327,10 @@ pub struct BrokerConfig {
     /// Address for the Prometheus `/metrics` scrape endpoint. `None` disables
     /// metrics entirely: no recorder is installed and no endpoint is served.
     pub metrics_addr: Option<SocketAddr>,
+    /// Which labels the broker's metrics carry. The default labels by full
+    /// topic name and by connection id, which grows without bound when
+    /// topics are per user or connections many; see [`MetricLabels`].
+    pub metric_labels: MetricLabels,
     /// The default per-connection publish rate limit. `None` disables rate
     /// limiting: every connection may publish without throttling.
     pub default_rate_limit: Option<RateLimitConfig>,
@@ -346,6 +403,7 @@ impl BrokerConfig {
             wal_dir: PathBuf::from("quicmq-wal"),
             max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
             metrics_addr: None,
+            metric_labels: MetricLabels::default(),
             default_rate_limit: None,
             publish_limits: Vec::new(),
             max_frame_bytes: quicmq_core::codec::MAX_FRAME_PAYLOAD as usize,

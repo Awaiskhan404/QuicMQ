@@ -246,7 +246,7 @@ impl Subscription {
         drop(self.delivery_tx);
         self.writer.abort();
         registry.unsubscribe(&self.topic, self.subscriber_id);
-        broker_metrics::subscription_closed(self.topic.as_str());
+        broker_metrics::subscription_closed(registry.metric_labels(), self.topic.as_str());
     }
 
     /// Drops a subscription the broker ended, whose forwarder has already
@@ -257,7 +257,7 @@ impl Subscription {
     fn finish(self, registry: &Registry) {
         drop(self.delivery_tx);
         registry.unsubscribe(&self.topic, self.subscriber_id);
-        broker_metrics::subscription_closed(self.topic.as_str());
+        broker_metrics::subscription_closed(registry.metric_labels(), self.topic.as_str());
     }
 }
 
@@ -1045,7 +1045,11 @@ impl ConnectionHandler {
             self.cancel.child_token(),
         ));
         let subscriber_id = subscription.id;
-        let delivered = broker_metrics::delivered_counter(topic.as_str(), self.connection_id);
+        let delivered = broker_metrics::delivered_counter(
+            self.ctx.registry.metric_labels(),
+            topic.as_str(),
+            self.connection_id,
+        );
         let cursor = Cursor::new(
             subscription,
             Arc::clone(&self.ctx.registry),
@@ -1069,7 +1073,7 @@ impl ConnectionHandler {
             self.cancel.child_token(),
         ));
 
-        broker_metrics::subscription_opened(topic.as_str());
+        broker_metrics::subscription_opened(self.ctx.registry.metric_labels(), topic.as_str());
         state.subscriptions.insert(
             topic.clone(),
             Subscription {
