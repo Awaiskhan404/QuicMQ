@@ -1046,7 +1046,23 @@ impl QuicMQClient {
     /// arrive. Useful for tests and tooling that need to observe a rejected
     /// publish; ordinary applications may ignore it.
     pub async fn next_error(&self) -> Option<ProtocolErrorReport> {
-        self.error_rx.lock().await.recv().await
+        let mut errors = self.error_rx.lock().await;
+        let mut closed = self.shared.closed_tx.subscribe();
+        loop {
+            // Errors received before the end are still reported.
+            if let Ok(report) = errors.try_recv() {
+                return Some(report);
+            }
+            if *closed.borrow_and_update() {
+                return None;
+            }
+            tokio::select! {
+                report = errors.recv() => return report,
+                // `self` keeps the sender alive, so this fires only when the
+                // connection ends; then drain what is left.
+                _ = closed.changed() => {}
+            }
+        }
     }
 
     /// Waits until the connection has ended and returns why: the broker's

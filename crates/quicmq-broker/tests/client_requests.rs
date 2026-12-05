@@ -444,3 +444,32 @@ async fn closed_reports_why(wire: Wire) {
         Some(ErrorCode::ShuttingDown.as_u16())
     );
 }
+
+/// `next_error` reports the errors received before the end, then `None`
+/// once the connection has ended.
+#[tokio::test]
+async fn next_error_ends_when_the_connection_ends() {
+    for wire in [Wire::Quic, Wire::WebSocket] {
+        let (broker, handle) = broker().await;
+        let client = connect(&broker, wire, "mona").await;
+        // A plain publish the hooks refuse: its ERROR answers no request.
+        client
+            .publish(topic("secret.x"), Bytes::new())
+            .await
+            .expect("queued");
+        client.flush().await.expect("processed");
+        assert_eq!(
+            handle.close_principal("mona", BrokerCloseReason::new("bye")),
+            1
+        );
+        let first = tokio::time::timeout(Duration::from_secs(5), client.next_error())
+            .await
+            .expect("in time");
+        assert_eq!(first.map(|r| r.code), Some(ErrorCode::NotAuthorized));
+        let end = tokio::time::timeout(Duration::from_secs(5), client.next_error())
+            .await
+            .expect("ends in time");
+        assert!(end.is_none(), "{wire:?}: {end:?}");
+        broker.shutdown().await;
+    }
+}
