@@ -24,6 +24,7 @@
 //! | `authorization_denials_total` | counter | `operation` (`subscribe`, `publish`, `replay`) |
 //! | `messages_dropped_total` | counter | `topic`, `class` (`durable`, `ephemeral`) |
 //! | `subscription_catch_ups_total` | counter | — |
+//! | `resyncs_sent_total` | counter | — |
 //! | `topic_lifecycle_total` | counter | `action` (`created`, `closed`, `deleted`, `released`) |
 //! | `connections_closed_by_embedder_total` | counter | — |
 //!
@@ -99,6 +100,12 @@ pub fn messages_dropped(topic: &str, class: crate::delivery::DeliveryClass, coun
         "class" => class.as_str(),
     )
     .increment(count);
+}
+
+/// Records a `RESYNC` sent to a subscriber of an ephemeral topic that fell
+/// behind (RT-7).
+pub fn resync_sent() {
+    metrics::counter!("resyncs_sent_total").increment(1);
 }
 
 /// Records an ordered subscription whose queue overflowed starting a catch-up
@@ -180,6 +187,10 @@ fn describe_metrics() {
         "Total messages that expired before delivery, by topic"
     );
     describe_gauge!("active_connections", "Currently active client connections");
+    describe_counter!(
+        "resyncs_sent_total",
+        "RESYNC frames sent to subscribers of ephemeral topics that fell behind"
+    );
     describe_counter!(
         "auth_failures_total",
         "Connections that failed authentication, by reason"

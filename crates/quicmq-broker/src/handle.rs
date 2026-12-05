@@ -233,6 +233,7 @@ impl BrokerHandle {
             registry: Arc::clone(&self.registry),
             cancel: self.cancel.clone(),
             delivered,
+            dropped: 0,
         })
     }
 
@@ -403,6 +404,9 @@ pub struct LocalSubscription {
     cancel: CancellationToken,
     /// This subscriber's `messages_delivered_total` series, resolved once.
     delivered: metrics::Counter,
+    /// Messages lost on an ephemeral topic because this subscriber fell
+    /// behind.
+    dropped: u64,
 }
 
 impl std::fmt::Debug for LocalSubscription {
@@ -432,21 +436,34 @@ impl LocalSubscription {
         if self.end.is_some() {
             return None;
         }
-        let next = tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => return None,
-            next = self.cursor.next() => next,
-        };
-        match next {
-            Next::Message(message) => {
-                self.delivered.increment(1);
-                Some(SharedMessage::into_message(message))
-            }
-            Next::End(end) => {
-                self.end = end;
-                None
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return None,
+                next = self.cursor.next() => next,
+            };
+            match next {
+                Next::Message(message) => {
+                    self.delivered.increment(1);
+                    return Some(SharedMessage::into_message(message));
+                }
+                Next::Gap(dropped) => {
+                    self.dropped = self.dropped.saturating_add(dropped);
+                }
+                Next::End(end) => {
+                    self.end = end;
+                    return None;
+                }
             }
         }
+    }
+
+    /// How many messages this subscription lost because it fell behind on an
+    /// ephemeral topic (its queue was full and the oldest messages were
+    /// dropped), counted as [`recv`](Self::recv) reaches each gap. Always 0
+    /// on durable topics.
+    pub fn dropped_messages(&self) -> u64 {
+        self.dropped
     }
 
     /// Why the broker ended this subscription, once [`recv`](Self::recv) has

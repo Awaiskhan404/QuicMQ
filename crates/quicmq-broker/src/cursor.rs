@@ -29,7 +29,7 @@ use quicmq_wal::WalError;
 
 use crate::fanout::SharedMessage;
 use crate::lifecycle::SubscriptionEnd;
-use crate::registry::{Registry, SubscriberReceiver, Subscription};
+use crate::registry::{Received, Registry, SubscriberReceiver, Subscription};
 
 /// A WAL replay that owns its state.
 type ReplayStream = Pin<Box<dyn Stream<Item = Result<Message, WalError>> + Send>>;
@@ -38,6 +38,9 @@ type ReplayStream = Pin<Box<dyn Stream<Item = Result<Message, WalError>> + Send>
 pub(crate) enum Next {
     /// The next message.
     Message(Arc<SharedMessage>),
+    /// The subscriber of an ephemeral topic fell behind and this many
+    /// messages were dropped here (RT-7).
+    Gap(u64),
     /// The subscription is over; `Some` when the broker ended it (topic
     /// closed or deleted, subscription revoked, history unreadable), `None`
     /// when its queue simply closed (unsubscribe, shutdown).
@@ -137,8 +140,12 @@ impl Cursor {
                 }
             }
 
-            let Some(message) = self.receiver.recv().await else {
-                return Next::End(self.end.get().cloned());
+            let message = match self.receiver.next().await {
+                Some(Received::Message(message)) => message,
+                // Only ephemeral queues report gaps, and those have no
+                // catch-up state.
+                Some(Received::Gap(dropped)) => return Next::Gap(dropped),
+                None => return Next::End(self.end.get().cloned()),
             };
             if let Some(gapless) = self.gapless.as_mut() {
                 if gapless.lagged.swap(false, Ordering::AcqRel) {
@@ -244,6 +251,7 @@ mod tests {
     async fn next_body(cursor: &mut Cursor) -> String {
         match tokio::time::timeout(std::time::Duration::from_secs(5), cursor.next()).await {
             Ok(Next::Message(m)) => String::from_utf8_lossy(&m.payload).into_owned(),
+            Ok(Next::Gap(dropped)) => panic!("unexpected gap of {dropped}"),
             Ok(Next::End(end)) => panic!("unexpected end: {end:?}"),
             Err(_) => panic!("timed out waiting for a message"),
         }
@@ -357,6 +365,7 @@ mod tests {
     fn describe(next: &Next) -> String {
         match next {
             Next::Message(m) => format!("message {}", m.id),
+            Next::Gap(dropped) => format!("gap of {dropped}"),
             Next::End(end) => format!("end {end:?}"),
         }
     }

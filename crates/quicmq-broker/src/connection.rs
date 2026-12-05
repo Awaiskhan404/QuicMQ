@@ -1390,6 +1390,22 @@ async fn forwarder_task(
                     return;
                 }
             }
+            // The subscriber fell behind on an ephemeral topic (RT-7). A
+            // request-scoped client is told where, so it can refresh its
+            // state; an older client cannot decode RESYNC and just misses
+            // the messages, as before.
+            Next::Gap(dropped) => {
+                if setup.request_scoped {
+                    let resync = Frame::Resync {
+                        topic: setup.topic.clone(),
+                        dropped,
+                    };
+                    if delivery_tx.send(resync).await.is_err() {
+                        return;
+                    }
+                    broker_metrics::resync_sent();
+                }
+            }
             // The queue closed without a reason: an unsubscribe or teardown,
             // which drops the subscription itself.
             Next::End(None) => return,
@@ -1604,6 +1620,7 @@ mod tests {
     use quicmq_core::{ContentType, Message, MessageId, Priority, TopicName};
 
     use super::*;
+    use crate::delivery::DeliveryClass;
     use crate::registry::PriorityReceiver;
     use crate::transport::Outbound;
 
@@ -1678,6 +1695,102 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Runs a forwarder over `queue` and returns every outbound frame,
+    /// decoded.
+    async fn forward_all(cursor: Cursor, request_scoped: bool) -> Vec<Frame> {
+        let (delivery_tx, mut delivery_rx) = FrameSender::channel(64);
+        let (ended, _ended_rx) = mpsc::channel(1);
+        forwarder_task(
+            cursor,
+            delivery_tx,
+            ForwarderSetup {
+                topic: TopicName::new("eph.t").expect("valid topic"),
+                subscriber_id: SubscriberId::for_tests(0),
+                delivered: metrics::Counter::noop(),
+                request_scoped,
+                opening: None,
+                ended,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+        let mut frames = Vec::new();
+        while let Ok(outbound) = delivery_rx.try_recv() {
+            let mut wire = outbound.into_bytes();
+            frames.push(
+                quicmq_core::codec::decode_frame_from(&mut wire, MAX_FRAME_PAYLOAD)
+                    .expect("decodes"),
+            );
+        }
+        frames
+    }
+
+    /// An ephemeral subscription that lost messages: queue capacity 2, five
+    /// published, then the subscription ends.
+    async fn lagging_ephemeral_cursor(dir: &tempfile::TempDir) -> Cursor {
+        let registry = Arc::new(
+            Registry::new(
+                16,
+                dir.path().to_path_buf(),
+                64 * 1024 * 1024,
+                None,
+                CancellationToken::new(),
+                0,
+            )
+            .with_ephemeral_capacity(2),
+        );
+        registry.set_resolver(Arc::new(crate::delivery::DeliveryClassRules::new(
+            DeliveryClass::Ephemeral,
+        )));
+        let t = TopicName::new("eph.t").expect("valid topic");
+        let sub = registry
+            .subscribe(&t, SubscribeMode::Ordered)
+            .await
+            .expect("subscribe");
+        let id = sub.id;
+        for i in 0..5u8 {
+            registry
+                .publish(
+                    t.clone(),
+                    ContentType::Raw,
+                    Priority::Normal,
+                    Bytes::from(vec![i]),
+                )
+                .await
+                .expect("publish");
+        }
+        registry.unsubscribe(&t, id);
+        Cursor::new(sub, Arc::clone(&registry), t, None)
+    }
+
+    #[tokio::test]
+    async fn a_request_scoped_forwarder_sends_resync_in_place_of_lost_messages() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let frames = forward_all(lagging_ephemeral_cursor(&dir).await, true).await;
+        assert_eq!(frames.len(), 3, "{frames:?}");
+        assert_eq!(
+            frames[0],
+            Frame::Resync {
+                topic: TopicName::new("eph.t").expect("valid topic"),
+                dropped: 3,
+            }
+        );
+        for (frame, expected) in frames[1..].iter().zip([3u8, 4]) {
+            match frame {
+                Frame::Deliver { payload, .. } => assert_eq!(payload[..], [expected]),
+                other => panic!("expected a delivery, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plain_forwarder_never_sends_resync() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let frames = forward_all(lagging_ephemeral_cursor(&dir).await, false).await;
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        assert!(frames.iter().all(|f| matches!(f, Frame::Deliver { .. })));
     }
 
     /// Two subscriptions to the same message write the same encoded bytes:

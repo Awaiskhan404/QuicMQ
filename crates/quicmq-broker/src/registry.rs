@@ -186,6 +186,8 @@ pub(crate) struct EphemeralQueue {
 struct EphemeralState {
     levels: [VecDeque<Arc<SharedMessage>>; 4],
     closed: bool,
+    /// Messages evicted since the consumer last heard of a gap.
+    dropped: u64,
 }
 
 impl EphemeralQueue {
@@ -194,6 +196,7 @@ impl EphemeralQueue {
             state: std::sync::Mutex::new(EphemeralState {
                 levels: Default::default(),
                 closed: false,
+                dropped: 0,
             }),
             notify: Notify::new(),
             capacity: capacity.max(1),
@@ -223,6 +226,9 @@ impl EphemeralQueue {
             };
             level.push_back(message);
             if evicted {
+                state.dropped = state.dropped.saturating_add(1);
+            }
+            if evicted {
                 Enqueued::QueuedEvictingOldest
             } else {
                 Enqueued::Queued
@@ -234,12 +240,18 @@ impl EphemeralQueue {
         outcome
     }
 
-    /// Pops the highest-priority message, or reports empty / closed.
-    fn try_pop(&self) -> Result<Arc<SharedMessage>, bool> {
+    /// Pops the highest-priority message — or, when messages were evicted
+    /// since the last pop, first reports that gap — or reports empty /
+    /// closed.
+    fn try_pop(&self) -> Result<Received, bool> {
         let mut state = self.lock();
+        if state.dropped > 0 {
+            let dropped = std::mem::take(&mut state.dropped);
+            return Ok(Received::Gap(dropped));
+        }
         for level in state.levels.iter_mut() {
             if let Some(message) = level.pop_front() {
-                return Ok(message);
+                return Ok(Received::Message(message));
             }
         }
         Err(state.closed)
@@ -252,17 +264,28 @@ impl EphemeralQueue {
         self.notify.notify_one();
     }
 
-    /// Returns the next message, waiting if the queue is empty; `None` once
-    /// the queue is closed and drained.
-    async fn pop(&self) -> Option<Arc<SharedMessage>> {
+    /// Returns the next message or gap, waiting if the queue is empty; `None`
+    /// once the queue is closed and drained.
+    async fn pop(&self) -> Option<Received> {
         loop {
             match self.try_pop() {
-                Ok(message) => return Some(message),
+                Ok(received) => return Some(received),
                 Err(true) => return None,
                 Err(false) => self.notify.notified().await,
             }
         }
     }
+}
+
+/// What a subscription's queue yields.
+#[derive(Debug)]
+pub(crate) enum Received {
+    /// The next message.
+    Message(Arc<SharedMessage>),
+    /// The subscriber fell behind: this many messages of an ephemeral topic
+    /// were evicted from its queue here (RT-7: the reader is told, and the
+    /// topic never waits for it).
+    Gap(u64),
 }
 
 /// The publishing side of an ephemeral subscriber. Dropping it (when the
@@ -336,14 +359,26 @@ impl From<PriorityReceiver> for SubscriberReceiver {
 impl SubscriberReceiver {
     /// Returns the next message in strict priority order (Critical, High,
     /// Normal, Low; FIFO within a level) — or, for an ordered subscription, in
-    /// id order — waiting if none is queued. Returns `None` once the
-    /// subscription has ended and everything queued has been drained.
-    /// Cancel-safe.
-    pub(crate) async fn recv(&mut self) -> Option<Arc<SharedMessage>> {
+    /// id order — waiting if none is queued. On an ephemeral topic a
+    /// [`Received::Gap`] comes first where the subscriber lost messages.
+    /// Returns `None` once the subscription has ended and everything queued
+    /// has been drained. Cancel-safe.
+    pub(crate) async fn next(&mut self) -> Option<Received> {
         match self {
-            SubscriberReceiver::Durable(receiver) => receiver.recv().await,
-            SubscriberReceiver::Ordered(receiver) => receiver.recv().await,
+            SubscriberReceiver::Durable(receiver) => receiver.recv().await.map(Received::Message),
+            SubscriberReceiver::Ordered(receiver) => receiver.recv().await.map(Received::Message),
             SubscriberReceiver::Ephemeral(receiver) => receiver.0.pop().await,
+        }
+    }
+
+    /// Like [`next`](Self::next), skipping gaps.
+    #[cfg(test)]
+    pub(crate) async fn recv(&mut self) -> Option<Arc<SharedMessage>> {
+        loop {
+            match self.next().await? {
+                Received::Message(message) => return Some(message),
+                Received::Gap(_) => {}
+            }
         }
     }
 }
@@ -1465,6 +1500,50 @@ mod tests {
             got.push(sub.receiver.recv().await.expect("message").payload[0]);
         }
         assert_eq!(got, vec![6, 7, 8, 9], "the newest four survive, in order");
+    }
+
+    #[tokio::test]
+    async fn ephemeral_queue_reports_each_gap_before_the_next_message() {
+        let dir = TempDir::new().expect("tempdir");
+        let registry = ephemeral_registry(&dir, 4);
+        let mut sub = registry
+            .subscribe(&topic("eph.a"), SubscribeMode::Ordered)
+            .await
+            .expect("sub");
+        for i in 0..10u8 {
+            publish_with(&registry, "eph.a", Priority::Normal, vec![i]).await;
+        }
+        assert!(matches!(sub.receiver.next().await, Some(Received::Gap(6))));
+        for expected in 6..10u8 {
+            match sub.receiver.next().await {
+                Some(Received::Message(m)) => assert_eq!(m.payload[0], expected),
+                other => panic!("expected message {expected}, got {other:?}"),
+            }
+        }
+        // A later overflow is a new gap, counted from zero.
+        for i in 10..15u8 {
+            publish_with(&registry, "eph.a", Priority::Normal, vec![i]).await;
+        }
+        assert!(matches!(sub.receiver.next().await, Some(Received::Gap(1))));
+        match sub.receiver.next().await {
+            Some(Received::Message(m)) => assert_eq!(m.payload[0], 11),
+            other => panic!("expected message 11, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn durable_queues_never_report_gaps() {
+        let dir = TempDir::new().expect("tempdir");
+        let registry = registry(&dir);
+        let mut sub = registry
+            .subscribe(&topic("d"), SubscribeMode::Ordered)
+            .await
+            .expect("sub");
+        publish(&registry, topic("d"), b"x").await;
+        assert!(matches!(
+            sub.receiver.next().await,
+            Some(Received::Message(_))
+        ));
     }
 
     #[tokio::test]

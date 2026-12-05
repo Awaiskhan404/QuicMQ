@@ -308,7 +308,18 @@ impl RawConn {
     /// stream (`None` once that stream ends), over WebSocket the next frame on
     /// the shared socket.
     pub async fn next_stream_frame(&mut self) -> Option<Frame> {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        self.next_stream_frame_within(Duration::from_secs(5))
+            .await
+            .expect("frame before the deadline")
+    }
+
+    /// Like [`next_stream_frame`](Self::next_stream_frame), but `Err` (not a
+    /// test failure) when nothing arrives within `within`.
+    pub async fn next_stream_frame_within(
+        &mut self,
+        within: Duration,
+    ) -> Result<Option<Frame>, tokio::time::error::Elapsed> {
+        tokio::time::timeout(within, async {
             match self {
                 RawConn::Quic {
                     connection,
@@ -325,7 +336,6 @@ impl RawConn {
             }
         })
         .await
-        .expect("frame before the deadline")
     }
 
     /// Waits until the broker has closed the connection, skipping any frames.
