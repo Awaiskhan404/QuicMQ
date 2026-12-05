@@ -13,6 +13,15 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 
 use crate::error::ClientError;
 
+/// The unspecified local address, OS-chosen port, of `target`'s family.
+fn local_bind_addr(target: &SocketAddr) -> SocketAddr {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    match target {
+        SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+    }
+}
+
 /// The ALPN protocol identifier; must match the broker's.
 const ALPN: &[u8] = b"quicmq/1";
 
@@ -219,10 +228,9 @@ impl ClientConfig {
             .map_err(|e| ClientError::Tls(format!("failed to build QUIC crypto: {e}")))?;
         let client_config = quinn::ClientConfig::new(Arc::new(quic_crypto));
 
-        // Bind to an unspecified local IPv4 address with an OS-chosen port.
-        let bind_addr: SocketAddr = "0.0.0.0:0"
-            .parse()
-            .map_err(|e| ClientError::Endpoint(format!("invalid bind address: {e}")))?;
+        // Bind to the unspecified local address of the broker's address
+        // family, with an OS-chosen port, so IPv6 brokers are reachable too.
+        let bind_addr = local_bind_addr(&self.server_addr);
         let mut endpoint =
             quinn::Endpoint::client(bind_addr).map_err(|e| ClientError::Endpoint(e.to_string()))?;
         endpoint.set_default_client_config(client_config);
@@ -312,6 +320,14 @@ mod tests {
 
     fn config() -> ClientConfig {
         ClientConfig::new("127.0.0.1:4242".parse().expect("addr"))
+    }
+
+    #[test]
+    fn binds_the_local_socket_in_the_broker_address_family() {
+        let v4 = local_bind_addr(&"203.0.113.7:4242".parse().expect("addr"));
+        assert!(v4.is_ipv4() && v4.ip().is_unspecified() && v4.port() == 0);
+        let v6 = local_bind_addr(&"[2001:db8::1]:4242".parse().expect("addr"));
+        assert!(v6.is_ipv6() && v6.ip().is_unspecified() && v6.port() == 0);
     }
 
     #[test]

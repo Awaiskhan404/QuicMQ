@@ -328,3 +328,30 @@ async fn connect_times_out_against_a_silent_websocket_server() {
     assert!(matches!(err, ClientError::Timeout(_)), "got {err:?}");
     assert!(started.elapsed() < Duration::from_secs(5));
 }
+
+/// The QUIC client reaches a broker on an IPv6 address (skipped where the
+/// host has no IPv6 loopback).
+#[tokio::test]
+async fn quic_client_reaches_an_ipv6_broker() {
+    let wal = tempfile::tempdir().expect("wal dir");
+    let mut config = quicmq_broker::BrokerConfig::new("[::1]:0".parse().expect("addr"));
+    config.wal_dir = wal.path().to_path_buf();
+    let broker = match quicmq_broker::Broker::bind(config).await {
+        Ok(broker) => broker,
+        Err(e) => {
+            eprintln!("SKIPPED quic_client_reaches_an_ipv6_broker: no IPv6 loopback ({e})");
+            return;
+        }
+    };
+    let addr = broker.local_addr().expect("addr");
+    let shutdown = broker.shutdown_token();
+    let task = tokio::spawn(broker.run());
+    let client = quicmq_client::QuicMQClient::connect(
+        quicmq_client::ClientConfig::new(addr).danger_accept_any_certificate(),
+    )
+    .await
+    .expect("connects over IPv6");
+    client.flush().await.expect("round trip");
+    shutdown.cancel();
+    let _ = task.await;
+}
