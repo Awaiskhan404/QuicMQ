@@ -124,7 +124,9 @@ impl SubscribeOptions {
     /// the subscription ends with
     /// [`SubscriptionEndReason::Lagged`](crate::SubscriptionEndReason::Lagged)
     /// instead of skipping messages; an ephemeral topic's newest messages are
-    /// dropped instead. At least 1. Defaults to [`DEFAULT_SUBSCRIPTION_CAPACITY`].
+    /// dropped instead, and reported where they were lost as
+    /// [`SubscriptionEvent::Resync`](crate::SubscriptionEvent::Resync). At
+    /// least 1. Defaults to [`DEFAULT_SUBSCRIPTION_CAPACITY`].
     pub fn with_capacity(mut self, capacity: usize) -> Self {
         self.capacity = capacity.max(1);
         self

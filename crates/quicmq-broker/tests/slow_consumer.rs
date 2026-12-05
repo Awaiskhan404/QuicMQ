@@ -14,6 +14,7 @@ use std::time::Duration;
 use bytes::{BufMut, Bytes, BytesMut};
 use common::{topic, RawConn, TestBroker, Wire};
 use quicmq_broker::{BrokerHandle, DeliveryClass, DeliveryClassRules};
+use quicmq_client::{SubscribeOptions, SubscriptionEvent};
 use quicmq_core::{Frame, TopicPattern};
 
 /// Messages published while the subscriber is not reading. Large enough to
@@ -160,7 +161,61 @@ async fn plain_subscriber_gets_no_resync(wire: Wire) {
     broker.shutdown().await;
 }
 
+/// Through the client library: whether the broker or the client's own
+/// queue (eight items here) dropped them, every lost message is reported as
+/// a `SubscriptionEvent::Resync` in its place.
+async fn client_reports_every_lost_message(wire: Wire) {
+    let (broker, handle) = broker().await;
+    let client = broker.connect(wire).await;
+    let mut subscriber = client
+        .subscribe_with(topic("eph.chat"), SubscribeOptions::new().with_capacity(8))
+        .await
+        .expect("subscribed");
+    assert!(subscriber.is_ephemeral());
+
+    publish_all(&handle).await;
+
+    let (mut delivered, mut dropped) = (0u64, 0u64);
+    let mut last: Option<u64> = None;
+    while delivered + dropped < MESSAGES {
+        let event = tokio::time::timeout(Duration::from_secs(5), subscriber.next_event())
+            .await
+            .expect("an event before the deadline")
+            .expect("subscription live");
+        match event {
+            SubscriptionEvent::Message(message) => {
+                let sequence =
+                    u64::from_be_bytes(message.payload[..8].try_into().expect("8 bytes"));
+                assert!(last.is_none_or(|l| sequence > l), "in order");
+                last = Some(sequence);
+                delivered += 1;
+            }
+            SubscriptionEvent::Resync { dropped: n } => {
+                assert!(n > 0);
+                dropped += n;
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+    assert_eq!(delivered + dropped, MESSAGES);
+    assert!(dropped > 0, "an unread subscription lost messages");
+    assert_eq!(subscriber.dropped_messages(), dropped);
+
+    // Still live: the next message arrives through `next`.
+    handle
+        .publish(topic("eph.chat"), payload(MESSAGES))
+        .await
+        .expect("publish");
+    let next = tokio::time::timeout(Duration::from_secs(5), subscriber.next())
+        .await
+        .expect("message before the deadline")
+        .expect("message");
+    assert_eq!(next.payload, payload(MESSAGES));
+    broker.shutdown().await;
+}
+
 both_transports! {
     request_scoped_resync => request_scoped_subscriber_is_told_what_it_lost;
     plain_no_resync => plain_subscriber_gets_no_resync;
+    client_resync => client_reports_every_lost_message;
 }

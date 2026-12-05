@@ -41,6 +41,17 @@
 //!
 //! They need a broker that supports request-scoped frames.
 //!
+//! ## Slow consumers on ephemeral topics
+//!
+//! A subscriber of an ephemeral topic that falls behind loses messages rather
+//! than slowing the topic: the broker drops the oldest it has queued for it,
+//! and this client drops new ones when the subscription's own queue is full.
+//! A [`subscribe_with`](QuicMQClient::subscribe_with) subscription is told
+//! where: [`Subscriber::next_event`] returns [`SubscriptionEvent::Resync`] with
+//! the number of messages lost at that point (the broker's `RESYNC` frames
+//! plus the client's own drops), so the application can refresh its state.
+//! [`Subscriber::next`] skips these events.
+//!
 //! ## Transports
 //!
 //! The same API runs over QUIC (the default) or WebSocket, selected with
@@ -69,7 +80,7 @@ pub use quicmq_core::{ContentType as MessageContentType, Priority as MessagePrio
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -97,10 +108,34 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What a [`Subscriber`] reads from its queue.
+enum Item {
+    Message(Message),
+    /// Messages lost at this point (ephemeral topics).
+    Resync(u64),
+}
+
+/// What [`Subscriber::next_event`] returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SubscriptionEvent {
+    /// The next message.
+    Message(Message),
+    /// The subscriber of an ephemeral topic fell behind: `dropped` messages
+    /// were lost at this point (dropped by the broker, which then sent
+    /// `RESYNC`, or by this client because the subscription's queue was
+    /// full). The subscription continues; refresh whatever state the topic
+    /// carries. Never reported on durable topics.
+    Resync {
+        /// How many messages were lost.
+        dropped: u64,
+    },
+}
+
 /// Where a topic's deliveries go.
 enum Route {
     /// A plain [`subscribe`](QuicMQClient::subscribe).
-    Plain(mpsc::Sender<Message>),
+    Plain(mpsc::Sender<Item>),
     /// A [`subscribe_with`](QuicMQClient::subscribe_with) subscription.
     Tracked(Arc<SubShared>),
 }
@@ -111,7 +146,11 @@ struct SubShared {
     topic: TopicName,
     /// Taken (dropped) when the subscription ends, which ends the
     /// subscriber's channel after what is queued.
-    tx: Mutex<Option<mpsc::Sender<Message>>>,
+    tx: Mutex<Option<mpsc::Sender<Item>>>,
+    /// Messages lost (on an ephemeral topic) that could not yet be reported
+    /// in the queue because it was full; reported before the next item, or
+    /// when the subscriber finds its queue empty.
+    pending_drops: AtomicU64,
     /// Why it ended, set before `tx` is dropped. Unset when the connection
     /// ended instead.
     end: OnceLock<SubscriptionEndReason>,
@@ -128,6 +167,19 @@ impl SubShared {
 
     fn is_active(&self) -> bool {
         lock(&self.tx).is_some()
+    }
+
+    /// Takes the losses not yet reported.
+    fn take_pending_drops(&self) -> u64 {
+        self.pending_drops.swap(0, Ordering::AcqRel)
+    }
+
+    fn add_pending_drops(&self, dropped: u64) {
+        let _ = self
+            .pending_drops
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_add(dropped))
+            });
     }
 }
 
@@ -260,9 +312,10 @@ impl Shared {
     }
 
     /// Hands `message` to `shared`'s subscriber. A full queue drops the
-    /// message on an ephemeral topic; on a durable one it ends the
-    /// subscription as lagged (asking the broker to stop), so the
-    /// application can resume without a gap instead of silently missing it.
+    /// message on an ephemeral topic (counted, and reported to the subscriber
+    /// as a resync); on a durable one it ends the subscription as lagged
+    /// (asking the broker to stop), so the application can resume without a
+    /// gap instead of silently missing it.
     fn deliver(&self, shared: &Arc<SubShared>, message: Message) {
         use tokio::sync::mpsc::error::TrySendError;
 
@@ -271,13 +324,28 @@ impl Shared {
             let Some(tx) = guard.as_ref() else {
                 return;
             };
-            matches!(tx.try_send(message), Err(TrySendError::Full(_)))
+            // Earlier losses come first, in their place before this message.
+            let pending = shared.take_pending_drops();
+            if pending > 0 {
+                if let Err(e) = tx.try_send(Item::Resync(pending)) {
+                    shared.add_pending_drops(pending);
+                    if matches!(e, TrySendError::Full(_)) {
+                        shared.add_pending_drops(1);
+                    }
+                    return;
+                }
+            }
+            matches!(
+                tx.try_send(Item::Message(message)),
+                Err(TrySendError::Full(_))
+            )
         };
         if !full {
             return;
         }
         if shared.ephemeral.load(Ordering::Relaxed) {
-            warn!(topic = %shared.topic, "subscriber queue full; dropping an ephemeral message");
+            debug!(topic = %shared.topic, "subscriber queue full; dropping an ephemeral message");
+            shared.add_pending_drops(1);
             return;
         }
         warn!(topic = %shared.topic, "subscriber queue full; ending the subscription as lagged");
@@ -291,6 +359,29 @@ impl Shared {
         shared.end_with(SubscriptionEndReason::Lagged);
     }
 
+    /// Reports `dropped` messages the broker discarded for `shared`'s
+    /// subscriber (`RESYNC`), in their place in the queue.
+    fn resync(&self, shared: &Arc<SubShared>, dropped: u64) {
+        let guard = lock(&shared.tx);
+        let Some(tx) = guard.as_ref() else {
+            return;
+        };
+        let total = shared.take_pending_drops().saturating_add(dropped);
+        if tx.try_send(Item::Resync(total)).is_err() {
+            shared.add_pending_drops(total);
+        }
+    }
+
+    /// Routes a `RESYNC` by topic (WebSocket, where every subscription shares
+    /// the socket).
+    fn route_resync(&self, topic: &TopicName, dropped: u64) {
+        let shared = match lock(&self.routes).get(topic) {
+            Some(Route::Tracked(shared)) => Arc::clone(shared),
+            _ => return,
+        };
+        self.resync(&shared, dropped);
+    }
+
     /// Routes a `DELIVER` from a QUIC delivery stream that carries a plain
     /// subscription: only to a plain route, never into a request-scoped
     /// subscription (whose frames come on its own stream).
@@ -299,7 +390,7 @@ impl Shared {
             Some(Route::Plain(tx)) => tx.clone(),
             _ => return,
         };
-        if tx.try_send(message).is_err() {
+        if tx.try_send(Item::Message(message)).is_err() {
             warn!("subscriber channel full; dropping message");
         }
     }
@@ -316,7 +407,7 @@ impl Shared {
                 // A full subscriber channel means the application is not
                 // consuming fast enough; drop rather than stall the reader,
                 // which would block delivery for this topic.
-                if tx.try_send(message).is_err() {
+                if tx.try_send(Item::Message(message)).is_err() {
                     warn!("subscriber channel full; dropping message");
                 }
             }
@@ -367,6 +458,7 @@ impl Shared {
                 code,
                 reason,
             } => self.subscription_ended(&topic, code, reason),
+            Frame::Resync { topic, dropped } => self.route_resync(&topic, dropped),
             Frame::UnsubscribeOk { request_id, .. } => {
                 if let Some(Pending::Unsubscribe(reply)) = self.take_pending(request_id) {
                     let _ = reply.send(Ok(()));
@@ -845,7 +937,7 @@ impl QuicMQClient {
     /// Returns [`ClientError::ConnectionClosed`] if the connection has ended.
     #[tracing::instrument(name = "QuicMQClient::subscribe", skip(self), fields(topic = %topic))]
     pub async fn subscribe(&self, topic: TopicName) -> Result<Subscriber, ClientError> {
-        let (tx, rx) = mpsc::channel::<Message>(SUBSCRIBER_CAPACITY);
+        let (tx, rx) = mpsc::channel::<Item>(SUBSCRIBER_CAPACITY);
         lock(&self.shared.routes).insert(topic.clone(), Route::Plain(tx));
 
         self.shared
@@ -861,6 +953,7 @@ impl QuicMQClient {
             rx,
             tracked: None,
             last_id: None,
+            dropped: 0,
         })
     }
 
@@ -893,10 +986,11 @@ impl QuicMQClient {
         options: SubscribeOptions,
     ) -> Result<Subscriber, ClientError> {
         let resume_after = options.resume_point(&topic);
-        let (tx, rx) = mpsc::channel::<Message>(options.capacity);
+        let (tx, rx) = mpsc::channel::<Item>(options.capacity);
         let shared = Arc::new(SubShared {
             topic: topic.clone(),
             tx: Mutex::new(Some(tx)),
+            pending_drops: AtomicU64::new(0),
             end: OnceLock::new(),
             ephemeral: AtomicBool::new(false),
         });
@@ -924,6 +1018,7 @@ impl QuicMQClient {
                 points: options.points,
             }),
             last_id: resume_after,
+            dropped: 0,
         })
     }
 
@@ -1171,11 +1266,13 @@ struct Tracked {
 /// Call [`next`](Subscriber::next) to await the next message on the topic.
 pub struct Subscriber {
     topic: TopicName,
-    rx: mpsc::Receiver<Message>,
+    rx: mpsc::Receiver<Item>,
     /// For [`QuicMQClient::subscribe_with`] subscriptions.
     tracked: Option<Tracked>,
     /// The last message id returned (or the resume point).
     last_id: Option<MessageId>,
+    /// Messages reported lost so far.
+    dropped: u64,
 }
 
 impl std::fmt::Debug for Subscriber {
@@ -1201,14 +1298,64 @@ impl Subscriber {
     /// [`ClientError::SubscriptionEnded`] when a request-scoped subscription
     /// ended while the connection stayed open, otherwise
     /// [`ClientError::ConnectionClosed`].
+    ///
+    /// On an ephemeral topic, messages lost because the subscriber fell
+    /// behind are skipped silently here (counted in
+    /// [`dropped_messages`](Self::dropped_messages)); use
+    /// [`next_event`](Self::next_event) to be told where.
     pub async fn next(&mut self) -> Result<Message, ClientError> {
-        match self.rx.recv().await {
-            Some(message) => {
+        loop {
+            match self.next_event().await? {
+                SubscriptionEvent::Message(message) => return Ok(message),
+                SubscriptionEvent::Resync { .. } => {}
+            }
+        }
+    }
+
+    /// Awaits the next message, or the point where messages of an ephemeral
+    /// topic were lost because the subscriber fell behind
+    /// ([`SubscriptionEvent::Resync`]): the broker dropped them (`RESYNC`) or
+    /// this subscription's queue was full. After a resync the subscription
+    /// continues; the application should refresh the state the topic
+    /// carries.
+    ///
+    /// # Errors
+    ///
+    /// As [`next`](Self::next).
+    pub async fn next_event(&mut self) -> Result<SubscriptionEvent, ClientError> {
+        use tokio::sync::mpsc::error::TryRecvError;
+
+        let item = match self.rx.try_recv() {
+            Ok(item) => Some(item),
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
+                // Losses after everything queued surface once it is drained.
+                match self.tracked.as_ref().map(|t| &t.shared) {
+                    Some(shared) => match shared.take_pending_drops() {
+                        0 => self.rx.recv().await,
+                        pending => match self.rx.try_recv() {
+                            // Queued meanwhile, so it came before those losses.
+                            Ok(item) => {
+                                shared.add_pending_drops(pending);
+                                Some(item)
+                            }
+                            Err(_) => Some(Item::Resync(pending)),
+                        },
+                    },
+                    None => self.rx.recv().await,
+                }
+            }
+        };
+        match item {
+            Some(Item::Message(message)) => {
                 self.last_id = Some(message.id);
                 if let Some(points) = self.tracked.as_ref().and_then(|t| t.points.as_ref()) {
                     points.record(&self.topic, message.id);
                 }
-                Ok(message)
+                Ok(SubscriptionEvent::Message(message))
+            }
+            Some(Item::Resync(dropped)) => {
+                self.dropped = self.dropped.saturating_add(dropped);
+                Ok(SubscriptionEvent::Resync { dropped })
             }
             None => Err(
                 match self.tracked.as_ref().and_then(|t| t.shared.end.get()) {
@@ -1217,6 +1364,14 @@ impl Subscriber {
                 },
             ),
         }
+    }
+
+    /// How many messages of an ephemeral topic this subscription has lost
+    /// so far because it fell behind, as reported by
+    /// [`next`](Self::next) and [`next_event`](Self::next_event) when they
+    /// reached each loss.
+    pub fn dropped_messages(&self) -> u64 {
+        self.dropped
     }
 
     /// The id of the last message [`next`](Self::next) returned — or, before
@@ -1469,6 +1624,11 @@ async fn delivery_reader_task(mut recv: quinn::RecvStream, shared: Arc<Shared>) 
                     None => shared.route_plain(message),
                 }
             }
+            Ok(Frame::Resync { dropped, .. }) => {
+                if let Some(sub) = &bound {
+                    shared.resync(sub, dropped);
+                }
+            }
             Ok(Frame::SubscriptionEnd { code, reason, .. }) => {
                 if let Some(sub) = bound.take() {
                     shared.uninstall(&sub);
@@ -1492,9 +1652,141 @@ async fn delivery_reader_task(mut recv: quinn::RecvStream, shared: Arc<Shared>) 
 
 #[cfg(test)]
 mod tests {
-    use quicmq_core::ErrorCode;
+    use quicmq_core::{ContentType, ErrorCode, Priority};
 
     use super::*;
+
+    fn topic() -> TopicName {
+        TopicName::new("eph.chat").expect("valid topic")
+    }
+
+    fn message(id: u64) -> Message {
+        Message::new(
+            MessageId(id),
+            topic(),
+            ContentType::Raw,
+            Priority::Normal,
+            Bytes::new(),
+            0,
+        )
+    }
+
+    /// A shared client state with one live, ephemeral, request-scoped
+    /// subscription whose queue holds `capacity` items.
+    fn tracked(capacity: usize) -> (Arc<Shared>, Subscriber) {
+        let (out_tx, _out_rx) = mpsc::channel(8);
+        let (err_tx, _err_rx) = mpsc::channel(8);
+        let shared = Shared::new(out_tx, err_tx);
+        let (tx, rx) = mpsc::channel(capacity);
+        let sub = Arc::new(SubShared {
+            topic: topic(),
+            tx: Mutex::new(Some(tx)),
+            pending_drops: AtomicU64::new(0),
+            end: OnceLock::new(),
+            ephemeral: AtomicBool::new(true),
+        });
+        shared.install(&sub);
+        let subscriber = Subscriber {
+            topic: topic(),
+            rx,
+            tracked: Some(Tracked {
+                shared: sub,
+                client: Arc::downgrade(&shared),
+                points: None,
+            }),
+            last_id: None,
+            dropped: 0,
+        };
+        (shared, subscriber)
+    }
+
+    async fn event(subscriber: &mut Subscriber) -> SubscriptionEvent {
+        tokio::time::timeout(Duration::from_secs(1), subscriber.next_event())
+            .await
+            .expect("an event")
+            .expect("not ended")
+    }
+
+    #[tokio::test]
+    async fn a_broker_resync_reaches_the_subscriber_in_place() {
+        let (shared, mut subscriber) = tracked(16);
+        shared
+            .dispatch(Frame::Deliver {
+                msg_id: MessageId(1),
+                topic: topic(),
+                content_type: ContentType::Raw,
+                priority: Priority::Normal,
+                payload: Bytes::new(),
+            })
+            .await;
+        shared
+            .dispatch(Frame::Resync {
+                topic: topic(),
+                dropped: 7,
+            })
+            .await;
+        shared
+            .dispatch(Frame::Deliver {
+                msg_id: MessageId(9),
+                topic: topic(),
+                content_type: ContentType::Raw,
+                priority: Priority::Normal,
+                payload: Bytes::new(),
+            })
+            .await;
+        assert!(
+            matches!(event(&mut subscriber).await, SubscriptionEvent::Message(m) if m.id == MessageId(1))
+        );
+        assert_eq!(
+            event(&mut subscriber).await,
+            SubscriptionEvent::Resync { dropped: 7 }
+        );
+        assert!(
+            matches!(event(&mut subscriber).await, SubscriptionEvent::Message(m) if m.id == MessageId(9))
+        );
+        assert_eq!(subscriber.dropped_messages(), 7);
+    }
+
+    #[tokio::test]
+    async fn messages_dropped_on_a_full_queue_are_reported_where_they_were_lost() {
+        let (shared, mut subscriber) = tracked(2);
+        let sub = match lock(&shared.routes).get(&topic()) {
+            Some(Route::Tracked(sub)) => Arc::clone(sub),
+            _ => panic!("route installed"),
+        };
+        for id in 0..5 {
+            shared.deliver(&sub, message(id));
+        }
+        // Two fit; three were dropped after them.
+        assert!(
+            matches!(event(&mut subscriber).await, SubscriptionEvent::Message(m) if m.id == MessageId(0))
+        );
+        assert!(
+            matches!(event(&mut subscriber).await, SubscriptionEvent::Message(m) if m.id == MessageId(1))
+        );
+        assert_eq!(
+            event(&mut subscriber).await,
+            SubscriptionEvent::Resync { dropped: 3 }
+        );
+        // A later loss is reported before the next message that fits.
+        shared.deliver(&sub, message(5));
+        shared.deliver(&sub, message(6));
+        shared.deliver(&sub, message(7));
+        shared.resync(&sub, 4);
+        assert!(
+            matches!(event(&mut subscriber).await, SubscriptionEvent::Message(m) if m.id == MessageId(5))
+        );
+        assert!(
+            matches!(event(&mut subscriber).await, SubscriptionEvent::Message(m) if m.id == MessageId(6))
+        );
+        assert_eq!(
+            event(&mut subscriber).await,
+            SubscriptionEvent::Resync { dropped: 5 }
+        );
+        shared.deliver(&sub, message(8));
+        assert_eq!(subscriber.next().await.expect("message").id, MessageId(8));
+        assert_eq!(subscriber.dropped_messages(), 8);
+    }
 
     #[test]
     fn auth_ok_is_an_accepting_verdict() {
