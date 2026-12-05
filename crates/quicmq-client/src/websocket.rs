@@ -161,6 +161,8 @@ pub(crate) struct FrameReader<S> {
     stream: S,
     buffer: Bytes,
     idle_timeout: Duration,
+    /// The code and reason of the broker's close frame, once one arrived.
+    close: Option<(u16, String)>,
 }
 
 impl<S> FrameReader<S>
@@ -172,7 +174,13 @@ where
             stream,
             buffer: Bytes::new(),
             idle_timeout,
+            close: None,
         }
+    }
+
+    /// The code and reason of the close frame the broker sent, if any.
+    pub(crate) fn close_frame(&self) -> Option<&(u16, String)> {
+        self.close.as_ref()
     }
 
     /// Returns the next inbound frame.
@@ -196,7 +204,11 @@ where
                     ))
                 })?;
             match next {
-                None | Some(Ok(Message::Close(_))) => return Err(ProtocolError::UnexpectedEof),
+                None => return Err(ProtocolError::UnexpectedEof),
+                Some(Ok(Message::Close(frame))) => {
+                    self.close = frame.map(|f| (u16::from(f.code), f.reason.to_string()));
+                    return Err(ProtocolError::UnexpectedEof);
+                }
                 Some(Ok(Message::Binary(data))) => self.buffer = data,
                 Some(Ok(_)) => {}
                 Some(Err(e)) => {

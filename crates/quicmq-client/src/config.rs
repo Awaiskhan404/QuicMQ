@@ -20,6 +20,12 @@ const ALPN: &[u8] = b"quicmq/1";
 /// transport setup plus, when a token is configured, authentication.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The default bound on waiting for the broker's reply to a request-scoped
+/// operation ([`subscribe_with`](crate::QuicMQClient::subscribe_with),
+/// [`unsubscribe`](crate::QuicMQClient::unsubscribe),
+/// [`publish_acked`](crate::QuicMQClient::publish_acked)).
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The default time a WebSocket client waits without receiving anything from
 /// the broker before treating the connection as lost. The broker pings idle
 /// WebSocket clients every 20 seconds by default.
@@ -102,6 +108,8 @@ pub struct ClientConfig {
     connect_timeout: Duration,
     /// Credentials sent in an `AUTH` frame on connect, if any.
     auth_token: Option<AuthToken>,
+    /// Bound on waiting for the reply to a request-scoped operation.
+    request_timeout: Duration,
 }
 
 impl ClientConfig {
@@ -118,7 +126,21 @@ impl ClientConfig {
             transport: Transport::Quic,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             auth_token: None,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
         }
+    }
+
+    /// Bounds the wait for the broker's reply to each request-scoped
+    /// operation (`SUBSCRIBE_OK`, `UNSUBSCRIBE_OK`, `PUBLISH_OK` or the
+    /// matching `ERROR`). Defaults to [`DEFAULT_REQUEST_TIMEOUT`].
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    /// Returns the request timeout.
+    pub fn request_timeout(&self) -> Duration {
+        self.request_timeout
     }
 
     /// Sets the token sent to the broker on connect.
