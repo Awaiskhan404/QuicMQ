@@ -303,6 +303,31 @@ impl RawConn {
         .expect("delivery before the deadline")
     }
 
+    /// Returns the next frame of this connection's (single) subscription's
+    /// delivery path, whatever its type: over QUIC from the subscription's own
+    /// stream (`None` once that stream ends), over WebSocket the next frame on
+    /// the shared socket.
+    pub async fn next_stream_frame(&mut self) -> Option<Frame> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            match self {
+                RawConn::Quic {
+                    connection,
+                    delivery,
+                    ..
+                } => {
+                    if delivery.is_none() {
+                        *delivery = Some(connection.accept_uni().await.ok()?);
+                    }
+                    let stream = delivery.as_mut()?;
+                    read_frame(stream).await.ok()
+                }
+                RawConn::WebSocket(_) => self.next_frame_inner().await,
+            }
+        })
+        .await
+        .expect("frame before the deadline")
+    }
+
     /// Waits until the broker has closed the connection, skipping any frames.
     /// Fails the test if it is still open after 5 seconds.
     pub async fn expect_closed(&mut self) {

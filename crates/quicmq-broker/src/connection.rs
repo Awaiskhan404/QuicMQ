@@ -161,10 +161,23 @@ struct ConnState {
     /// configured with a default rate limit. Owned here and never shared, so
     /// the single-threaded poll-based driving in `handle_publish` is sound.
     rate_limiter: Option<PublishRateLimiter>,
+    /// Set once the client sends any request-scoped frame. Such a client
+    /// understands the broker-initiated frames (`GOAWAY`).
+    request_scoped: bool,
     /// Handed to each forwarder, to report a subscription the broker ended.
     ended_tx: mpsc::Sender<Ended>,
     /// Drained by the command loop, which then drops the subscription.
     ended_rx: mpsc::Receiver<Ended>,
+}
+
+/// One `PUBLISH` or `PUBLISH_REQ`.
+struct PublishRequest {
+    /// `Some` for a `PUBLISH_REQ`.
+    request_id: Option<u32>,
+    topic: TopicName,
+    content_type: quicmq_core::ContentType,
+    priority: quicmq_core::Priority,
+    payload: bytes::Bytes,
 }
 
 /// A subscription whose forwarder stopped because the broker ended it.
@@ -506,6 +519,7 @@ impl ConnectionHandler {
                 .default_rate_limit
                 .as_ref()
                 .map(PublishRateLimiter::new),
+            request_scoped: false,
             ended_tx,
             ended_rx,
         };
@@ -712,8 +726,50 @@ impl ConnectionHandler {
                 priority,
                 payload,
             } => {
-                self.handle_publish(topic, content_type, priority, payload, out_tx, state)
-                    .await?;
+                let publish = PublishRequest {
+                    request_id: None,
+                    topic,
+                    content_type,
+                    priority,
+                    payload,
+                };
+                self.handle_publish(publish, out_tx, state).await?;
+            }
+            Frame::PublishReq {
+                request_id,
+                topic,
+                content_type,
+                priority,
+                payload,
+            } => {
+                state.request_scoped = true;
+                let publish = PublishRequest {
+                    request_id: Some(request_id),
+                    topic,
+                    content_type,
+                    priority,
+                    payload,
+                };
+                self.handle_publish(publish, out_tx, state).await?;
+            }
+            Frame::SubscribeReq {
+                request_id,
+                topic,
+                resume_after,
+            } => {
+                self.handle_subscribe_req(
+                    request_id,
+                    topic,
+                    resume_after,
+                    out_tx,
+                    deliveries,
+                    state,
+                )
+                .await?;
+            }
+            Frame::Unsubscribe { request_id, topic } => {
+                self.handle_unsubscribe(request_id, topic, out_tx, state)
+                    .await;
             }
             Frame::Ack { msg_id } => {
                 self.handle_ack(msg_id, &state.subscriptions);
@@ -747,17 +803,6 @@ impl ConnectionHandler {
                         code: ErrorCode::MalformedFrame,
                         message: "client sent a broker-only frame type".to_string(),
                         request_id: None,
-                    })
-                    .await;
-            }
-            Frame::SubscribeReq { request_id, .. }
-            | Frame::Unsubscribe { request_id, .. }
-            | Frame::PublishReq { request_id, .. } => {
-                let _ = out_tx
-                    .send(Frame::Error {
-                        code: ErrorCode::UnknownFrameType,
-                        message: "request-scoped frames are not supported yet".to_string(),
-                        request_id: Some(request_id),
                     })
                     .await;
             }
@@ -920,46 +965,52 @@ impl ConnectionHandler {
         Ok(())
     }
 
-    /// Handles a `PUBLISH`: enforces the rate limit and payload size, then logs
-    /// and fans out the payload.
+    /// Handles a `PUBLISH` (`request_id: None`) or `PUBLISH_REQ`: enforces
+    /// the rate limit and payload size, then logs and fans out the payload. A
+    /// `PUBLISH_REQ` is answered with `PUBLISH_OK` or an `ERROR` carrying its
+    /// request id; a plain `PUBLISH` hears back only on failure.
     async fn handle_publish(
         &self,
-        topic: TopicName,
-        content_type: quicmq_core::ContentType,
-        priority: quicmq_core::Priority,
-        payload: bytes::Bytes,
+        publish: PublishRequest,
         out_tx: &mpsc::Sender<Frame>,
         state: &mut ConnState,
     ) -> Result<(), ConnError> {
+        let PublishRequest {
+            request_id,
+            topic,
+            content_type,
+            priority,
+            payload,
+        } = publish;
         // Rate limit first, before any work: a throttled publish should cost the
         // broker nothing beyond the rejection.
         if let Some(limiter) = state.rate_limiter.as_mut() {
             if !acquire_publish_permit(limiter).await {
                 warn!(%topic, "publish rejected: rate limit exceeded");
-                let _ = out_tx
-                    .send(Frame::Error {
-                        code: ErrorCode::RateLimited,
-                        message: "publish rate limit exceeded".to_string(),
-                        request_id: None,
-                    })
-                    .await;
+                send_error(
+                    out_tx,
+                    ErrorCode::RateLimited,
+                    "publish rate limit exceeded".to_string(),
+                    request_id,
+                )
+                .await;
                 return Ok(());
             }
         }
 
         if payload.len() > self.ctx.config.max_payload_bytes {
             warn!(%topic, len = payload.len(), "rejecting oversized payload");
-            let _ = out_tx
-                .send(Frame::Error {
-                    code: ErrorCode::PayloadTooLarge,
-                    message: format!(
-                        "payload of {} bytes exceeds limit of {}",
-                        payload.len(),
-                        self.ctx.config.max_payload_bytes
-                    ),
-                    request_id: None,
-                })
-                .await;
+            send_error(
+                out_tx,
+                ErrorCode::PayloadTooLarge,
+                format!(
+                    "payload of {} bytes exceeds limit of {}",
+                    payload.len(),
+                    self.ctx.config.max_payload_bytes
+                ),
+                request_id,
+            )
+            .await;
             return Ok(());
         }
 
@@ -969,7 +1020,7 @@ impl ConnectionHandler {
             .authorize_publish(&state.principal, &topic)
             .await
         {
-            deny(out_tx, "publish", &topic, &denied, None).await;
+            deny(out_tx, "publish", &topic, &denied, request_id).await;
             return Ok(());
         }
 
@@ -979,14 +1030,19 @@ impl ConnectionHandler {
             .publish(topic.clone(), content_type, priority, payload)
             .await
         {
-            Ok((msg_id, delivered)) => debug!(%msg_id, delivered, "published"),
+            Ok((msg_id, delivered)) => {
+                debug!(%msg_id, delivered, "published");
+                if let Some(request_id) = request_id {
+                    let _ = out_tx.send(Frame::PublishOk { request_id, msg_id }).await;
+                }
+            }
             Err(BrokerError::TopicClosed { reason, .. }) => {
                 debug!(%topic, "publish refused: topic is closed");
                 send_error(
                     out_tx,
                     ErrorCode::TopicClosed,
                     format!("publish on {topic} refused: topic is closed: {reason}"),
-                    None,
+                    request_id,
                 )
                 .await;
             }
@@ -995,16 +1051,109 @@ impl ConnectionHandler {
                 // rather than silently dropping or delivering a non-durable
                 // message.
                 warn!(error = %e, "publish failed");
-                let _ = out_tx
-                    .send(Frame::Error {
-                        code: ErrorCode::MalformedFrame,
-                        message: format!("publish failed: {e}"),
-                        request_id: None,
-                    })
-                    .await;
+                send_error(
+                    out_tx,
+                    ErrorCode::MalformedFrame,
+                    format!("publish failed: {e}"),
+                    request_id,
+                )
+                .await;
             }
         }
         Ok(())
+    }
+
+    /// Handles a `SUBSCRIBE_REQ`: replaces any subscription this connection
+    /// has to the topic, authorizes, subscribes in id order (gap-free, with
+    /// WAL catch-up and an optional resume point on durable topics) and
+    /// starts delivery with `SUBSCRIBE_OK` as the first frame of the
+    /// subscription's stream. Failures are an `ERROR` with the request id.
+    async fn handle_subscribe_req(
+        &self,
+        request_id: u32,
+        topic: TopicName,
+        resume_after: Option<MessageId>,
+        out_tx: &mpsc::Sender<Frame>,
+        deliveries: &DeliveryOpener,
+        state: &mut ConnState,
+    ) -> Result<(), ConnError> {
+        debug!(
+            request_id,
+            resume = resume_after.is_some(),
+            "subscribe request"
+        );
+        state.request_scoped = true;
+        // A new request for the same topic replaces the old subscription. Its
+        // stream simply ends; over WebSocket every frame it already queued
+        // precedes the new SUBSCRIBE_OK.
+        if let Some(previous) = state.subscriptions.remove(&topic) {
+            previous.shutdown(&self.ctx.registry);
+        }
+
+        if let Err(denied) = self
+            .ctx
+            .hooks
+            .authorize_subscribe(&state.principal, &topic)
+            .await
+        {
+            deny(out_tx, "subscribe", &topic, &denied, Some(request_id)).await;
+            return Ok(());
+        }
+
+        let subscription = match self
+            .ctx
+            .registry
+            .subscribe(&topic, SubscribeMode::Ordered)
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(error = %e, "failed to open subscription");
+                send_error(
+                    out_tx,
+                    ErrorCode::MalformedFrame,
+                    format!("could not subscribe to {topic}: {e}"),
+                    Some(request_id),
+                )
+                .await;
+                return Ok(());
+            }
+        };
+        // On a closed topic the subscription delivers the history after the
+        // resume point (if any) and then its SUBSCRIPTION_END.
+        let ok = Frame::SubscribeOk {
+            request_id,
+            topic: topic.clone(),
+            ephemeral: subscription.class == DeliveryClass::Ephemeral,
+        };
+        self.start_subscription(
+            subscription,
+            topic,
+            resume_after,
+            Some(ok),
+            deliveries,
+            state,
+        )
+        .await
+    }
+
+    /// Handles an `UNSUBSCRIBE`: ends the subscription (if any) and confirms
+    /// with `UNSUBSCRIBE_OK`.
+    async fn handle_unsubscribe(
+        &self,
+        request_id: u32,
+        topic: TopicName,
+        out_tx: &mpsc::Sender<Frame>,
+        state: &mut ConnState,
+    ) {
+        debug!(request_id, "unsubscribe");
+        state.request_scoped = true;
+        if let Some(subscription) = state.subscriptions.remove(&topic) {
+            subscription.shutdown(&self.ctx.registry);
+        }
+        let _ = out_tx
+            .send(Frame::UnsubscribeOk { request_id, topic })
+            .await;
     }
 
     /// Handles an `ACK`: records the acknowledgement for every subscription on
