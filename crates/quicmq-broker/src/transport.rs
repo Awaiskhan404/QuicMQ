@@ -160,38 +160,30 @@ pub(crate) async fn delivery_writer_task(
     }
 }
 
-/// Owns the QUIC control send stream and writes every outbound frame in order.
+/// Owns the QUIC control send stream and writes every outbound frame in order,
+/// until every sender is dropped.
+///
+/// It deliberately watches no cancellation token: on shutdown or close the
+/// connection handler queues a final `GOAWAY` (or `ERROR`) and then drops its
+/// sender, and the writer must flush that frame first. The handler bounds the
+/// wait and aborts a writer whose peer does not read.
 pub(crate) async fn quic_control_writer_task(
     mut send: quinn::SendStream,
     mut out_rx: mpsc::Receiver<Frame>,
-    cancel: CancellationToken,
 ) {
-    loop {
-        tokio::select! {
-            maybe_frame = out_rx.recv() => match maybe_frame {
-                Some(frame) => {
-                    if let Err(e) = write_frame(&mut send, &frame).await {
-                        debug!(error = %e, "control write failed; ending writer");
-                        return;
-                    }
-                }
-                // All senders dropped: connection is tearing down. Finish the
-                // stream so the client sees a clean end, and give the peer a
-                // moment to acknowledge the final frames (such as an ERROR
-                // explaining an imminent close): closing the connection
-                // discards stream data the peer has not yet acknowledged.
-                None => {
-                    let _ = send.finish();
-                    let _ = tokio::time::timeout(FINISH_LINGER, send.stopped()).await;
-                    return;
-                }
-            },
-            _ = cancel.cancelled() => {
-                let _ = send.finish();
-                return;
-            }
+    while let Some(frame) = out_rx.recv().await {
+        if let Err(e) = write_frame(&mut send, &frame).await {
+            debug!(error = %e, "control write failed; ending writer");
+            return;
         }
     }
+    // All senders dropped: connection is tearing down. Finish the stream so
+    // the client sees a clean end, and give the peer a moment to acknowledge
+    // the final frames (such as an ERROR or GOAWAY explaining an imminent
+    // close): closing the connection discards stream data the peer has not
+    // yet acknowledged.
+    let _ = send.finish();
+    let _ = tokio::time::timeout(FINISH_LINGER, send.stopped()).await;
 }
 
 /// Returns `true` if an I/O error from the frame reader means the connection

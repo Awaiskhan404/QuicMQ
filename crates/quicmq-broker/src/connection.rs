@@ -42,10 +42,12 @@ use uuid::Uuid;
 
 use crate::auth::{Authenticator, ConnectionInfo, Principal};
 use crate::config::BrokerConfig;
+use crate::control::{ConnCommand, ConnectionRegistry, COMMAND_CAPACITY};
 use crate::cursor::{Cursor, Next};
 use crate::delivery::DeliveryClass;
 use crate::error::BrokerError;
 use crate::hooks::Hooks;
+use crate::lifecycle::CloseReason;
 use crate::metrics::{self as broker_metrics};
 use crate::rate_limit::PublishRateLimiter;
 use crate::registry::{Registry, SubscribeMode, SubscriberId};
@@ -53,6 +55,7 @@ use crate::transport::{
     delivery_writer_task, is_disconnect, quic_control_writer_task, ControlReader, DeliveryOpener,
     TransportKind,
 };
+use crate::websocket::CloseCell;
 
 /// Capacity of each topic's delivery channel feeding its uni-stream writer.
 ///
@@ -90,6 +93,8 @@ pub(crate) struct BrokerContext {
     pub(crate) authenticator: Option<Arc<dyn Authenticator>>,
     /// Lifecycle and authorization callbacks.
     pub(crate) hooks: Arc<dyn Hooks>,
+    /// Live connections, for embedder control.
+    pub(crate) connections: Arc<ConnectionRegistry>,
 }
 
 /// Guarantees [`Hooks::on_disconnect`] runs exactly once for a connection that
@@ -143,6 +148,8 @@ struct Session {
     /// The QUIC connection, so a failed authentication can close it with a
     /// reason. `None` for WebSocket, whose writer sends a close frame itself.
     quic: Option<quinn::Connection>,
+    /// Over WebSocket, the code and reason the writer closes with.
+    ws_close: Option<CloseCell>,
     /// Facts about the connection for the authenticator.
     info: ConnectionInfo,
     /// When authentication (if required) must have completed.
@@ -168,6 +175,18 @@ struct ConnState {
     ended_tx: mpsc::Sender<Ended>,
     /// Drained by the command loop, which then drops the subscription.
     ended_rx: mpsc::Receiver<Ended>,
+    /// Commands from the embedding application ([`ConnectionRegistry`]).
+    commands: mpsc::Receiver<ConnCommand>,
+}
+
+/// Why the command loop stopped.
+enum LoopExit {
+    /// The client went away.
+    ClientGone,
+    /// The broker is shutting down.
+    Shutdown,
+    /// The embedding application closed the connection.
+    Closed(CloseReason),
 }
 
 /// One `PUBLISH` or `PUBLISH_REQ`.
@@ -324,7 +343,11 @@ impl ConnectionHandler {
                     _ = tokio::time::sleep_until(auth_deadline), if auth_required => {
                         debug!("authentication timed out before the control stream opened");
                         broker_metrics::auth_failed("timeout");
-                        close_quic(&connection, "authentication timed out");
+                        close_quic(
+                            &connection,
+                            ErrorCode::AuthenticationFailed.as_u16(),
+                            "authentication timed out",
+                        );
                         Ok(None)
                     }
                 };
@@ -346,11 +369,10 @@ impl ConnectionHandler {
         // A writer task owns the control send stream; the command loop and
         // PING/PONG/ERROR replies write by sending frames down this channel.
         let (out_tx, out_rx) = mpsc::channel::<Frame>(CONTROL_CAPACITY);
-        let writer = tokio::spawn(quic_control_writer_task(
-            send,
-            out_rx,
-            self.cancel.child_token(),
-        ));
+        // The writer is not tied to the connection's token: it stops when the
+        // channel closes, after flushing a final GOAWAY or ERROR (bounded by
+        // `finish`).
+        let writer = tokio::spawn(quic_control_writer_task(send, out_rx));
 
         self.serve(Session {
             reader: ControlReader::Quic(recv),
@@ -358,6 +380,7 @@ impl ConnectionHandler {
             writer,
             deliveries: DeliveryOpener::Quic(connection.clone()),
             quic: Some(connection),
+            ws_close: None,
             info,
             auth_deadline,
         })
@@ -406,11 +429,12 @@ impl ConnectionHandler {
 
             let (sink, stream) = ws.split();
             let (out_tx, out_rx) = mpsc::channel::<Frame>(CONTROL_CAPACITY);
+            let close = CloseCell::default();
             let writer = tokio::spawn(crate::websocket::writer_task(
                 sink,
                 out_rx,
                 config.ping_interval,
-                self.cancel.child_token(),
+                close.clone(),
             ));
             let deliveries = DeliveryOpener::Shared(out_tx.clone());
             let result = self
@@ -423,6 +447,7 @@ impl ConnectionHandler {
                     writer,
                     deliveries,
                     quic: None,
+                    ws_close: Some(close),
                     info: ConnectionInfo::new(self.connection_id, TransportKind::WebSocket, peer),
                     auth_deadline,
                 })
@@ -450,6 +475,7 @@ impl ConnectionHandler {
             writer,
             deliveries,
             quic,
+            ws_close,
             info,
             auth_deadline,
         } = session;
@@ -473,7 +499,11 @@ impl ConnectionHandler {
                         // learns why rather than seeing a bare disconnect.
                         self.finish(out_tx, deliveries, writer).await;
                         if let Some(connection) = &quic {
-                            close_quic(connection, &reason);
+                            close_quic(
+                                connection,
+                                ErrorCode::AuthenticationFailed.as_u16(),
+                                &reason,
+                            );
                         }
                         return Ok(());
                     }
@@ -489,9 +519,15 @@ impl ConnectionHandler {
         let auth_acknowledged = authenticated.is_some();
         let principal = authenticated.unwrap_or_else(Principal::anonymous);
 
-        // The connection is now bound to its principal. Lifecycle hooks run
-        // before the client is acknowledged, so when `connect` returns on the
-        // client, `on_connect` has completed.
+        // The connection is now bound to its principal. It is registered for
+        // embedder control first, so a hook may already close it (commands
+        // wait in the queue until the command loop starts). Lifecycle hooks
+        // run before the client is acknowledged, so when `connect` returns on
+        // the client, `on_connect` has completed.
+        let (command_tx, commands) = mpsc::channel(COMMAND_CAPACITY);
+        self.ctx
+            .connections
+            .register(&info, principal.id(), command_tx, self.cancel.clone());
         self.ctx.hooks.on_connect(&principal, &info).await;
         let disconnect = DisconnectGuard {
             hooks: Arc::clone(&self.ctx.hooks),
@@ -522,19 +558,33 @@ impl ConnectionHandler {
             request_scoped: false,
             ended_tx,
             ended_rx,
+            commands,
         };
 
         let result = self
             .command_loop(&mut reader, &out_tx, &deliveries, &mut state)
             .await;
+        self.ctx.connections.deregister(self.connection_id);
 
-        // Tear down: stop each subscription's tasks, then end the control writer.
+        // Tear down: stop each subscription's tasks, then end the control
+        // writer, which flushes a final GOAWAY or ERROR first.
         for (_, sub) in state.subscriptions.drain() {
             sub.shutdown(&self.ctx.registry);
         }
+        let close = match &result {
+            Ok(LoopExit::Closed(reason)) => Some(reason.clone()),
+            Ok(LoopExit::Shutdown) => Some(CloseReason::shutting_down()),
+            Ok(LoopExit::ClientGone) | Err(_) => None,
+        };
+        if let (Some(close), Some(cell)) = (&close, &ws_close) {
+            cell.set(close.code(), close.reason());
+        }
         self.finish(out_tx, deliveries, writer).await;
+        if let (Some(close), Some(connection)) = (&close, &quic) {
+            close_quic(connection, close.code(), close.reason());
+        }
         disconnect.fire().await;
-        result
+        result.map(|_| ())
     }
 
     /// Ends the control writer — letting it flush anything queued, bounded by
@@ -607,14 +657,15 @@ impl ConnectionHandler {
         }
     }
 
-    /// Reads and dispatches frames until the stream ends or shutdown fires.
+    /// Reads and dispatches frames until the stream ends, shutdown fires or
+    /// the embedding application closes the connection.
     async fn command_loop(
         &self,
         reader: &mut ControlReader,
         out_tx: &mpsc::Sender<Frame>,
         deliveries: &DeliveryOpener,
         state: &mut ConnState,
-    ) -> Result<(), ConnError> {
+    ) -> Result<LoopExit, ConnError> {
         loop {
             let frame = tokio::select! {
                 read = reader.read_frame(MAX_FRAME_PAYLOAD) => read,
@@ -625,16 +676,53 @@ impl ConnectionHandler {
                     }
                     continue;
                 }
+                command = state.commands.recv() => {
+                    // The registry holds a sender until the loop ends.
+                    match command {
+                        Some(ConnCommand::Close(reason)) => {
+                            debug!(code = reason.code(), reason = reason.reason(), "closed by the embedder");
+                            broker_metrics::connection_closed_by_embedder();
+                            if state.request_scoped {
+                                let _ = out_tx
+                                    .send(Frame::GoAway {
+                                        code: reason.code(),
+                                        reason: reason.reason().to_string(),
+                                    })
+                                    .await;
+                            }
+                            return Ok(LoopExit::Closed(reason));
+                        }
+                        Some(ConnCommand::DropSubscription { topic, end }) => {
+                            if let Some(sub) = state.subscriptions.get(&topic) {
+                                debug!(%topic, "subscription dropped by the embedder");
+                                // The forwarder delivers what is queued, then
+                                // the end, and reports back like any end.
+                                self.ctx
+                                    .registry
+                                    .end_subscriber(&topic, sub.subscriber_id, end);
+                            }
+                        }
+                        None => {}
+                    }
+                    continue;
+                }
                 _ = self.cancel.cancelled() => {
                     // Graceful broker shutdown: tell the client and stop.
-                    let _ = out_tx
-                        .send(Frame::Error {
+                    let goodbye = if state.request_scoped {
+                        let close = CloseReason::shutting_down();
+                        Frame::GoAway {
+                            code: close.code(),
+                            reason: close.reason().to_string(),
+                        }
+                    } else {
+                        Frame::Error {
                             code: ErrorCode::MalformedFrame,
                             message: "broker shutting down".to_string(),
                             request_id: None,
-                        })
-                        .await;
-                    return Ok(());
+                        }
+                    };
+                    let _ = out_tx.send(goodbye).await;
+                    return Ok(LoopExit::Shutdown);
                 }
             };
 
@@ -646,11 +734,11 @@ impl ConnectionHandler {
                 // cleanly; do not try to send an ERROR frame down a dead stream.
                 Err(ProtocolError::UnexpectedEof) => {
                     debug!("client disconnected");
-                    return Ok(());
+                    return Ok(LoopExit::ClientGone);
                 }
                 Err(ProtocolError::Io(e)) if is_disconnect(&e) => {
                     debug!(error = %e, "client disconnected");
-                    return Ok(());
+                    return Ok(LoopExit::ClientGone);
                 }
                 Err(e) => {
                     // A genuine protocol error (unknown frame type, bad length
@@ -1464,10 +1552,10 @@ fn reject(metric_reason: &'static str, client_reason: String) -> AuthOutcome {
     AuthOutcome::Rejected(client_reason)
 }
 
-/// Closes a QUIC connection with the `AUTHENTICATION_FAILED` code as the
-/// application error code and `reason` (truncated) as the close reason.
-fn close_quic(connection: &quinn::Connection, reason: &str) {
-    let code = quinn::VarInt::from_u32(u32::from(ErrorCode::AuthenticationFailed.as_u16()));
+/// Closes a QUIC connection with `code` as the application error code and
+/// `reason` (truncated) as the close reason.
+fn close_quic(connection: &quinn::Connection, code: u16, reason: &str) {
+    let code = quinn::VarInt::from_u32(u32::from(code));
     let mut end = reason.len().min(MAX_CLOSE_REASON);
     while end > 0 && !reason.is_char_boundary(end) {
         end -= 1;

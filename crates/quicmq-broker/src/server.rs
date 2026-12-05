@@ -13,6 +13,7 @@ use tracing::{debug, info, warn};
 use crate::auth::Authenticator;
 use crate::config::{BrokerConfig, WebSocketTls};
 use crate::connection::{BrokerContext, ConnectionHandler};
+use crate::control::ConnectionRegistry;
 use crate::delivery::DeliveryClassResolver;
 use crate::error::BrokerError;
 use crate::handle::BrokerHandle;
@@ -43,6 +44,8 @@ pub struct Broker {
     authenticator: Option<Arc<dyn Authenticator>>,
     /// Lifecycle and authorization callbacks; [`AllowAll`] by default.
     hooks: Arc<dyn Hooks>,
+    /// Live connections, shared with every [`BrokerHandle`].
+    connections: Arc<ConnectionRegistry>,
 }
 
 impl Broker {
@@ -119,6 +122,7 @@ impl Broker {
             tracker: TaskTracker::new(),
             authenticator: None,
             hooks: Arc::new(AllowAll),
+            connections: Arc::new(ConnectionRegistry::default()),
         })
     }
 
@@ -133,6 +137,7 @@ impl Broker {
             Arc::clone(&self.registry),
             Arc::clone(&self.config),
             self.cancel.clone(),
+            Arc::clone(&self.connections),
         )
     }
 
@@ -231,6 +236,7 @@ impl Broker {
             config: Arc::clone(&self.config),
             authenticator: self.authenticator.clone(),
             hooks: Arc::clone(&self.hooks),
+            connections: Arc::clone(&self.connections),
         });
 
         let websocket_task = match self.websocket.take() {
@@ -275,13 +281,10 @@ impl Broker {
             }
         }
 
-        // Close the endpoint and let in-flight connections drain. Handlers
-        // observe their cancellation child tokens and finish their streams.
-        self.endpoint.close(0u32.into(), b"broker shutting down");
-        self.endpoint.wait_idle().await;
-
-        // The WebSocket accept loop observes the same token; then wait for
-        // every connection handler (both transports) to finish tearing down.
+        // Let in-flight connections finish first: each handler observes its
+        // child token, tells its client (GOAWAY or ERROR), flushes, and
+        // closes its own connection. Only then is the QUIC endpoint closed,
+        // which would otherwise cut those final frames off.
         if let Some(task) = websocket_task {
             let _ = task.await;
         }
@@ -295,6 +298,8 @@ impl Broker {
                 "connection handlers still running after shutdown grace period"
             );
         }
+        self.endpoint.close(0u32.into(), b"broker shutting down");
+        self.endpoint.wait_idle().await;
 
         // The metrics endpoint shares the broker's cancellation token, so the
         // `wait_idle` above has already signalled it to stop; await its task so

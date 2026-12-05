@@ -25,6 +25,7 @@
 //! | `messages_dropped_total` | counter | `topic`, `class` (`durable`, `ephemeral`) |
 //! | `subscription_catch_ups_total` | counter | — |
 //! | `topic_lifecycle_total` | counter | `action` (`created`, `closed`, `deleted`, `released`) |
+//! | `connections_closed_by_embedder_total` | counter | — |
 //!
 //! `wal_append_duration_seconds` and `wal_segment_count` are emitted by the
 //! `quicmq-wal` crate; the rest are emitted here.
@@ -107,6 +108,11 @@ pub fn subscription_caught_up() {
 /// `closed`, `deleted` or `released`.
 pub fn topic_lifecycle(action: &'static str) {
     metrics::counter!("topic_lifecycle_total", "action" => action).increment(1);
+}
+
+/// Records the embedding application closing one connection.
+pub fn connection_closed_by_embedder() {
+    metrics::counter!("connections_closed_by_embedder_total").increment(1);
 }
 
 /// Records a hook denying `operation` (`subscribe`, `publish` or `replay`).

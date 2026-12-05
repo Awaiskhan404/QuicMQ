@@ -840,7 +840,6 @@ impl Registry {
     /// Ends one subscription with `end`: its reader receives what is already
     /// queued, then sees the end. Returns `false` if the topic or slot is
     /// already gone.
-    #[allow(dead_code)] // Used by embedder connection control.
     pub(crate) fn end_subscriber(
         &self,
         topic: &TopicName,

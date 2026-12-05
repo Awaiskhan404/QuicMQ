@@ -14,11 +14,15 @@
 //! - [`DeliveryClassResolver`] / [`DeliveryClassRules`] — choose which topics
 //!   are durable (logged, replayable) and which ephemeral (memory only);
 //! - [`BrokerHandle`] — publish and subscribe in-process, with no network
-//!   connection.
+//!   connection; manage topic lifecycles (create, close, delete with WAL
+//!   cleanup); close connections and end subscriptions from outside.
+/// Re-exported: connection ids ([`ConnectionInfo::id`]) are UUIDs.
+pub use uuid::Uuid;
 
 mod auth;
 mod config;
 mod connection;
+mod control;
 mod cursor;
 mod delivery;
 mod error;
@@ -49,6 +53,6 @@ pub use async_trait::async_trait;
 pub use error::BrokerError;
 pub use handle::{BrokerHandle, LocalSubscription, PublishReceipt};
 pub use hooks::{AllowAll, Denied, Hooks};
-pub use lifecycle::{SubscribeOptions, SubscriptionEnd, TopicInfo};
+pub use lifecycle::{CloseReason, InvalidCloseCode, SubscribeOptions, SubscriptionEnd, TopicInfo};
 pub use server::Broker;
 pub use transport::TransportKind;

@@ -1,7 +1,8 @@
-//! Public types for topic lifecycle and subscription ends.
+//! Public types for topic lifecycle, subscription ends and connection control.
 
 use std::sync::Arc;
 
+use quicmq_core::error::{APPLICATION_CODE_MAX, APPLICATION_CODE_MIN};
 use quicmq_core::ErrorCode;
 
 use crate::delivery::DeliveryClass;
@@ -83,9 +84,96 @@ impl SubscribeOptions {
     }
 }
 
+/// Why the embedding application closes a connection.
+///
+/// Clients that use request-scoped frames receive the code and reason in a
+/// `GOAWAY` frame; every client then sees the transport close (a QUIC
+/// application close carrying the same code and reason, or a WebSocket close
+/// frame).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloseReason {
+    code: u16,
+    reason: String,
+}
+
+/// An application close code outside `4000..=4999`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("application close codes must be in 4000..=4999, got {0}")]
+pub struct InvalidCloseCode(pub u16);
+
+impl CloseReason {
+    /// Closes with the generic [`ErrorCode::ConnectionClosed`] code.
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            code: ErrorCode::ConnectionClosed.as_u16(),
+            reason: reason.into(),
+        }
+    }
+
+    /// Closes with an application-defined `code` in `4000..=4999`, so the
+    /// client can tell kinds of closes apart without parsing `reason`.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidCloseCode`] for a code outside that range.
+    pub fn with_code(code: u16, reason: impl Into<String>) -> Result<Self, InvalidCloseCode> {
+        if !(APPLICATION_CODE_MIN..=APPLICATION_CODE_MAX).contains(&code) {
+            return Err(InvalidCloseCode(code));
+        }
+        Ok(Self {
+            code,
+            reason: reason.into(),
+        })
+    }
+
+    /// The broker's own shutdown close.
+    pub(crate) fn shutting_down() -> Self {
+        Self {
+            code: ErrorCode::ShuttingDown.as_u16(),
+            reason: "broker shutting down".to_string(),
+        }
+    }
+
+    /// The close code.
+    pub fn code(&self) -> u16 {
+        self.code
+    }
+
+    /// The client-visible reason.
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_reason_codes() {
+        assert_eq!(
+            CloseReason::new("bye").code(),
+            ErrorCode::ConnectionClosed.as_u16()
+        );
+        assert_eq!(
+            CloseReason::with_code(4001, "signed out")
+                .expect("valid")
+                .code(),
+            4001
+        );
+        assert_eq!(
+            CloseReason::with_code(1008, "x"),
+            Err(InvalidCloseCode(1008))
+        );
+        assert_eq!(
+            CloseReason::with_code(5000, "x"),
+            Err(InvalidCloseCode(5000))
+        );
+        assert_eq!(
+            CloseReason::shutting_down().code(),
+            ErrorCode::ShuttingDown.as_u16()
+        );
+    }
 
     #[test]
     fn subscription_end_accessors() {

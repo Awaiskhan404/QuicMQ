@@ -12,13 +12,15 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
 use quicmq_core::codec::{decode_frame_from, encode_frame, FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD};
-use quicmq_core::{Frame, ProtocolError};
+use quicmq_core::error::{APPLICATION_CODE_MAX, APPLICATION_CODE_MIN};
+use quicmq_core::{ErrorCode, Frame, ProtocolError};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -42,6 +44,46 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long the accept loop backs off after a failed `accept` (for example
 /// when the process is out of file descriptors) before trying again.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+/// The longest close reason a WebSocket close frame carries, in bytes.
+const MAX_CLOSE_REASON: usize = 123;
+
+/// The code and reason a connection's WebSocket writer closes with, set by the
+/// connection handler before it drops its sender. Unset means a normal close.
+#[derive(Clone, Default)]
+pub(crate) struct CloseCell(Arc<std::sync::Mutex<Option<(u16, String)>>>);
+
+impl CloseCell {
+    /// Records the protocol close `code` and `reason`.
+    pub(crate) fn set(&self, code: u16, reason: &str) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((code, reason.to_string()));
+    }
+
+    /// The WebSocket close code and reason to send. Application codes
+    /// (`4000..=4999`) are sent as they are; the broker's own codes map onto
+    /// the closest WebSocket code (the precise one is in the `GOAWAY`).
+    fn take(&self) -> (CloseCode, String) {
+        let recorded = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        match recorded {
+            None => (CloseCode::Normal, String::new()),
+            Some((code, mut reason)) => {
+                let ws_code = if (APPLICATION_CODE_MIN..=APPLICATION_CODE_MAX).contains(&code) {
+                    CloseCode::from(code)
+                } else if code == ErrorCode::ShuttingDown.as_u16() {
+                    CloseCode::Away
+                } else {
+                    CloseCode::Policy
+                };
+                let mut end = reason.len().min(MAX_CLOSE_REASON);
+                while end > 0 && !reason.is_char_boundary(end) {
+                    end -= 1;
+                }
+                reason.truncate(end);
+                (ws_code, reason)
+            }
+        }
+    }
+}
 
 /// The largest WebSocket message the broker accepts: one maximum-size frame.
 fn max_message_bytes() -> usize {
@@ -193,14 +235,15 @@ fn ws_read_error(error: WsError) -> ProtocolError {
 /// binary message, pinging the client every `ping_interval`.
 ///
 /// Frames queued back-to-back are written with a single flush. When every
-/// sender is dropped the writer sends a normal close; when `cancel` fires
-/// (broker shutdown) it sends a "going away" close. Neither close may delay
-/// teardown by more than [`CLOSE_TIMEOUT`].
+/// sender is dropped the writer sends a close frame with the code and reason in
+/// `close` (a normal close if unset), bounded by [`CLOSE_TIMEOUT`]. Like the
+/// QUIC control writer it watches no cancellation token, so a final `GOAWAY`
+/// or `ERROR` is flushed before the close.
 pub(crate) async fn writer_task(
     mut sink: SplitSink<WebSocketStream<WsIo>, Message>,
     mut out_rx: mpsc::Receiver<Frame>,
     ping_interval: Duration,
-    cancel: CancellationToken,
+    close_with: CloseCell,
 ) {
     let start = tokio::time::Instant::now() + ping_interval;
     let mut ping = tokio::time::interval_at(start, ping_interval);
@@ -216,7 +259,8 @@ pub(crate) async fn writer_task(
                     }
                 }
                 None => {
-                    close(&mut sink, CloseCode::Normal).await;
+                    let (code, reason) = close_with.take();
+                    close(&mut sink, code, reason).await;
                     return;
                 }
             },
@@ -225,10 +269,6 @@ pub(crate) async fn writer_task(
                     debug!(error = %e, "websocket ping failed; ending writer");
                     return;
                 }
-            }
-            _ = cancel.cancelled() => {
-                close(&mut sink, CloseCode::Away).await;
-                return;
             }
         }
     }
@@ -247,11 +287,15 @@ async fn write_batch(
     sink.flush().await
 }
 
-/// Sends a close frame with `code`, bounded by [`CLOSE_TIMEOUT`].
-async fn close(sink: &mut SplitSink<WebSocketStream<WsIo>, Message>, code: CloseCode) {
+/// Sends a close frame with `code` and `reason`, bounded by [`CLOSE_TIMEOUT`].
+async fn close(
+    sink: &mut SplitSink<WebSocketStream<WsIo>, Message>,
+    code: CloseCode,
+    reason: String,
+) {
     let frame = CloseFrame {
         code,
-        reason: "".into(),
+        reason: reason.into(),
     };
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
         let _ = sink.send(Message::Close(Some(frame))).await;

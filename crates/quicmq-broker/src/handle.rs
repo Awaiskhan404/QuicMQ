@@ -7,11 +7,13 @@ use quicmq_core::{ContentType, Message, MessageId, Priority, TopicName};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::auth::ConnectionInfo;
 use crate::config::BrokerConfig;
+use crate::control::ConnectionRegistry;
 use crate::cursor::{Cursor, Next};
 use crate::delivery::DeliveryClass;
 use crate::error::BrokerError;
-use crate::lifecycle::{SubscribeOptions, SubscriptionEnd, TopicInfo};
+use crate::lifecycle::{CloseReason, SubscribeOptions, SubscriptionEnd, TopicInfo};
 use crate::registry::{Registry, SubscribeMode, SubscriberId};
 
 /// In-process access to a broker, for applications that embed it.
@@ -32,6 +34,12 @@ use crate::registry::{Registry, SubscribeMode, SubscriberId};
 /// [`close_topic`](Self::close_topic), [`delete_topic`](Self::delete_topic)
 /// (which removes the topic's WAL segments) and
 /// [`release_topic`](Self::release_topic).
+///
+/// And it controls live network connections: close them by connection id or
+/// by principal ([`close_connection`](Self::close_connection),
+/// [`close_principal`](Self::close_principal)) — for example when a session
+/// is revoked — or end one connection's subscription to a topic
+/// ([`drop_subscription`](Self::drop_subscription)).
 ///
 /// Because a handle can exist before the broker runs, hooks can hold one —
 /// for example to publish to a principal's topic from
@@ -70,6 +78,7 @@ pub struct BrokerHandle {
     registry: Arc<Registry>,
     config: Arc<BrokerConfig>,
     cancel: CancellationToken,
+    connections: Arc<ConnectionRegistry>,
 }
 
 impl std::fmt::Debug for BrokerHandle {
@@ -96,11 +105,13 @@ impl BrokerHandle {
         registry: Arc<Registry>,
         config: Arc<BrokerConfig>,
         cancel: CancellationToken,
+        connections: Arc<ConnectionRegistry>,
     ) -> Self {
         Self {
             registry,
             config,
             cancel,
+            connections,
         }
     }
 
@@ -303,6 +314,64 @@ impl BrokerHandle {
     /// loading or creating it.
     pub async fn topic_info(&self, topic: &TopicName) -> Option<TopicInfo> {
         self.registry.topic_info(topic).await
+    }
+
+    /// Closes network connection `connection_id` (as in
+    /// [`ConnectionInfo::id`]): a client that uses request-scoped frames gets
+    /// a `GOAWAY` with `reason`'s code and text, then the transport closes
+    /// (QUIC application close or WebSocket close frame with the same code and
+    /// text). Its subscriptions end and [`Hooks::on_disconnect`] runs as for
+    /// any disconnect. Returns `false` if no such connection is open.
+    ///
+    /// The close is asynchronous: this returns once the connection has been
+    /// told. A connection too stuck to take the command is torn down without
+    /// a `GOAWAY`.
+    ///
+    /// [`Hooks::on_disconnect`]: crate::Hooks::on_disconnect
+    pub fn close_connection(&self, connection_id: Uuid, reason: CloseReason) -> bool {
+        self.connections.close(connection_id, reason)
+    }
+
+    /// Closes every network connection bound to principal `principal_id`
+    /// (see [`close_connection`](Self::close_connection)); returns how many.
+    /// Use it to cut a principal off — a revoked session, a ban.
+    pub fn close_principal(&self, principal_id: &str, reason: CloseReason) -> usize {
+        self.connections.close_principal(principal_id, reason)
+    }
+
+    /// Ends network connection `connection_id`'s subscription to `topic`: it
+    /// receives what is already queued, then — if it subscribed with
+    /// `SUBSCRIBE_REQ` — a `SUBSCRIPTION_END` with `SUBSCRIPTION_REVOKED` and
+    /// `reason`; a plain subscription's delivery stream just ends. The
+    /// connection stays open, and its hooks still decide whether it may
+    /// subscribe again. Returns `false` if the connection is not open or
+    /// cannot take the command now; `true` does not mean it was subscribed.
+    pub fn drop_subscription(&self, connection_id: Uuid, topic: &TopicName, reason: &str) -> bool {
+        self.connections
+            .drop_subscription(connection_id, topic, reason)
+    }
+
+    /// Ends the subscription to `topic` on every connection of
+    /// `principal_id` (see [`drop_subscription`](Self::drop_subscription));
+    /// returns how many connections took the command.
+    pub fn drop_principal_subscription(
+        &self,
+        principal_id: &str,
+        topic: &TopicName,
+        reason: &str,
+    ) -> usize {
+        self.connections
+            .drop_principal_subscription(principal_id, topic, reason)
+    }
+
+    /// The open network connections of `principal_id`.
+    pub fn connections_of(&self, principal_id: &str) -> Vec<ConnectionInfo> {
+        self.connections.connections_of(principal_id)
+    }
+
+    /// How many authenticated network connections are open.
+    pub fn connection_count(&self) -> usize {
+        self.connections.count()
     }
 
     /// Returns `topic`'s delivery class without creating the topic.
