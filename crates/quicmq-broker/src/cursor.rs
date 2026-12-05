@@ -27,6 +27,7 @@ use futures::{Stream, StreamExt};
 use quicmq_core::{ErrorCode, Message, MessageId, TopicName};
 use quicmq_wal::WalError;
 
+use crate::fanout::SharedMessage;
 use crate::lifecycle::SubscriptionEnd;
 use crate::registry::{Registry, SubscriberReceiver, Subscription};
 
@@ -36,7 +37,7 @@ type ReplayStream = Pin<Box<dyn Stream<Item = Result<Message, WalError>> + Send>
 /// What a [`Cursor`] yields.
 pub(crate) enum Next {
     /// The next message.
-    Message(Arc<Message>),
+    Message(Arc<SharedMessage>),
     /// The subscription is over; `Some` when the broker ended it (topic
     /// closed or deleted, subscription revoked, history unreadable), `None`
     /// when its queue simply closed (unsubscribe, shutdown).
@@ -125,7 +126,7 @@ impl Cursor {
                                 continue;
                             }
                             gapless.last_sent = Some(message.id);
-                            return Next::Message(Arc::new(message));
+                            return Next::Message(SharedMessage::new(message));
                         }
                         Some(Err(e)) => {
                             gapless.replay = None;

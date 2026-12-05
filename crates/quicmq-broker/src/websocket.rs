@@ -18,11 +18,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
-use quicmq_core::codec::{decode_frame_from, encode_frame, FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD};
+use quicmq_core::codec::{decode_frame_from, FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD};
 use quicmq_core::error::{APPLICATION_CODE_MAX, APPLICATION_CODE_MIN};
 use quicmq_core::{ErrorCode, Frame, ProtocolError};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig as WsProtocolConfig};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
@@ -33,6 +32,7 @@ use tokio_util::task::TaskTracker;
 use tracing::{debug, warn};
 
 use crate::config::WebSocketConfig;
+use crate::transport::{FrameReceiver, Outbound};
 
 /// The byte stream under a WebSocket: TLS-wrapped TCP, or plain TCP.
 pub(crate) type WsIo = Either<tokio_rustls::server::TlsStream<TcpStream>, TcpStream>;
@@ -241,7 +241,7 @@ fn ws_read_error(error: WsError) -> ProtocolError {
 /// or `ERROR` is flushed before the close.
 pub(crate) async fn writer_task(
     mut sink: SplitSink<WebSocketStream<WsIo>, Message>,
-    mut out_rx: mpsc::Receiver<Frame>,
+    mut out_rx: FrameReceiver,
     ping_interval: Duration,
     close_with: CloseCell,
 ) {
@@ -275,14 +275,16 @@ pub(crate) async fn writer_task(
 }
 
 /// Writes `first` and any frames already queued behind it, then flushes once.
+///
+/// A shared, already encoded `DELIVER` becomes the binary message as it is.
 async fn write_batch(
     sink: &mut SplitSink<WebSocketStream<WsIo>, Message>,
-    first: Frame,
-    out_rx: &mut mpsc::Receiver<Frame>,
+    first: Outbound,
+    out_rx: &mut FrameReceiver,
 ) -> Result<(), WsError> {
-    sink.feed(Message::Binary(encode_frame(&first))).await?;
-    while let Ok(frame) = out_rx.try_recv() {
-        sink.feed(Message::Binary(encode_frame(&frame))).await?;
+    sink.feed(Message::Binary(first.into_bytes())).await?;
+    while let Ok(outbound) = out_rx.try_recv() {
+        sink.feed(Message::Binary(outbound.into_bytes())).await?;
     }
     sink.flush().await
 }

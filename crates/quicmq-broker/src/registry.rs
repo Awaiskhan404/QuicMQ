@@ -49,6 +49,7 @@ use tracing::warn;
 
 use crate::delivery::{DeliveryClass, DeliveryClassResolver, DeliveryClassRules};
 use crate::error::BrokerError;
+use crate::fanout::SharedMessage;
 use crate::lifecycle::{SubscriptionEnd, TopicInfo};
 
 /// The default per-priority capacity of an ephemeral subscriber queue.
@@ -110,10 +111,10 @@ pub(crate) enum SubscribeMode {
 /// toward a slow client without one slow subscriber stalling the publisher's
 /// fan-out to the others.
 struct PrioritySender {
-    critical: mpsc::Sender<Arc<Message>>,
-    high: mpsc::Sender<Arc<Message>>,
-    normal: mpsc::Sender<Arc<Message>>,
-    low: mpsc::Sender<Arc<Message>>,
+    critical: mpsc::Sender<Arc<SharedMessage>>,
+    high: mpsc::Sender<Arc<SharedMessage>>,
+    normal: mpsc::Sender<Arc<SharedMessage>>,
+    low: mpsc::Sender<Arc<SharedMessage>>,
 }
 
 impl PrioritySender {
@@ -122,7 +123,7 @@ impl PrioritySender {
     /// A full channel is treated as a non-delivery for this subscriber
     /// ([`Enqueued::Dropped`]) rather than blocking the publisher's fan-out to
     /// other subscribers; the client can recover the gap with `REPLAY`.
-    fn send(&self, message: Arc<Message>) -> Enqueued {
+    fn send(&self, message: Arc<SharedMessage>) -> Enqueued {
         use tokio::sync::mpsc::error::TrySendError;
 
         let channel = match message.priority {
@@ -183,7 +184,7 @@ pub(crate) struct EphemeralQueue {
 }
 
 struct EphemeralState {
-    levels: [VecDeque<Arc<Message>>; 4],
+    levels: [VecDeque<Arc<SharedMessage>>; 4],
     closed: bool,
 }
 
@@ -207,7 +208,7 @@ impl EphemeralQueue {
 
     /// Queues `message`, evicting the oldest message of its priority if that
     /// level is full.
-    fn push(&self, message: Arc<Message>) -> Enqueued {
+    fn push(&self, message: Arc<SharedMessage>) -> Enqueued {
         let outcome = {
             let mut state = self.lock();
             if state.closed {
@@ -234,7 +235,7 @@ impl EphemeralQueue {
     }
 
     /// Pops the highest-priority message, or reports empty / closed.
-    fn try_pop(&self) -> Result<Arc<Message>, bool> {
+    fn try_pop(&self) -> Result<Arc<SharedMessage>, bool> {
         let mut state = self.lock();
         for level in state.levels.iter_mut() {
             if let Some(message) = level.pop_front() {
@@ -253,7 +254,7 @@ impl EphemeralQueue {
 
     /// Returns the next message, waiting if the queue is empty; `None` once
     /// the queue is closed and drained.
-    async fn pop(&self) -> Option<Arc<Message>> {
+    async fn pop(&self) -> Option<Arc<SharedMessage>> {
         loop {
             match self.try_pop() {
                 Ok(message) => return Some(message),
@@ -291,14 +292,14 @@ enum SubscriberSender {
     /// flag telling its reader that a message did not fit and must be read
     /// from the WAL.
     Ordered {
-        tx: mpsc::Sender<Arc<Message>>,
+        tx: mpsc::Sender<Arc<SharedMessage>>,
         lagged: Arc<AtomicBool>,
     },
     Ephemeral(EphemeralSender),
 }
 
 impl SubscriberSender {
-    fn send(&self, message: Arc<Message>) -> Enqueued {
+    fn send(&self, message: Arc<SharedMessage>) -> Enqueued {
         use tokio::sync::mpsc::error::TrySendError;
 
         match self {
@@ -321,7 +322,7 @@ pub(crate) enum SubscriberReceiver {
     /// A durable topic's four priority channels.
     Durable(PriorityReceiver),
     /// An ordered durable subscription's id-ordered queue.
-    Ordered(mpsc::Receiver<Arc<Message>>),
+    Ordered(mpsc::Receiver<Arc<SharedMessage>>),
     /// An ephemeral topic's drop-oldest queue.
     Ephemeral(EphemeralReceiver),
 }
@@ -338,7 +339,7 @@ impl SubscriberReceiver {
     /// id order — waiting if none is queued. Returns `None` once the
     /// subscription has ended and everything queued has been drained.
     /// Cancel-safe.
-    pub(crate) async fn recv(&mut self) -> Option<Arc<Message>> {
+    pub(crate) async fn recv(&mut self) -> Option<Arc<SharedMessage>> {
         match self {
             SubscriberReceiver::Durable(receiver) => receiver.recv().await,
             SubscriberReceiver::Ordered(receiver) => receiver.recv().await,
@@ -353,13 +354,13 @@ impl SubscriberReceiver {
 /// first, then High, Normal, Low.
 pub struct PriorityReceiver {
     /// Critical-priority deliveries. Drained before all others.
-    pub critical: mpsc::Receiver<Arc<Message>>,
+    pub critical: mpsc::Receiver<Arc<SharedMessage>>,
     /// High-priority deliveries.
-    pub high: mpsc::Receiver<Arc<Message>>,
+    pub high: mpsc::Receiver<Arc<SharedMessage>>,
     /// Normal-priority deliveries (the default).
-    pub normal: mpsc::Receiver<Arc<Message>>,
+    pub normal: mpsc::Receiver<Arc<SharedMessage>>,
     /// Low-priority deliveries. Drained last.
-    pub low: mpsc::Receiver<Arc<Message>>,
+    pub low: mpsc::Receiver<Arc<SharedMessage>>,
 }
 
 impl PriorityReceiver {
@@ -374,7 +375,7 @@ impl PriorityReceiver {
     /// ignored and the loop re-drains; the end is reported only once *every*
     /// channel is closed, so lower-priority leftovers are never lost. (All
     /// four senders live in one slot and are dropped together.)
-    pub async fn recv(&mut self) -> Option<Arc<Message>> {
+    pub async fn recv(&mut self) -> Option<Arc<SharedMessage>> {
         loop {
             match self.try_recv_in_priority_order() {
                 TryDrain::Message(message) => return Some(message),
@@ -422,7 +423,7 @@ impl PriorityReceiver {
 /// The outcome of one non-blocking priority drain attempt.
 enum TryDrain {
     /// A message was dequeued from the highest non-empty channel.
-    Message(Arc<Message>),
+    Message(Arc<SharedMessage>),
     /// No channel had a message ready, but at least one is still open.
     Empty,
     /// Every channel is closed and drained: the subscriber is gone.
@@ -904,7 +905,7 @@ impl Registry {
             // The id is only known after generation; record it on the span now.
             tracing::Span::current().record("msg_id", id.as_u64());
             let topic_name = topic.clone();
-            let message = Arc::new(Message::new(
+            let message = SharedMessage::new(Message::new(
                 id,
                 topic,
                 content_type,
@@ -918,7 +919,7 @@ impl Registry {
             // buffer (when batching is enabled). The flush resolves the batched
             // append.
             if let Some(wal) = &state.wal {
-                wal.append(&message).await?;
+                wal.append(message.message()).await?;
                 wal.flush().await?;
             }
 

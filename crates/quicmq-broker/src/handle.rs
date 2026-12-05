@@ -13,6 +13,7 @@ use crate::control::ConnectionRegistry;
 use crate::cursor::{Cursor, Next};
 use crate::delivery::DeliveryClass;
 use crate::error::BrokerError;
+use crate::fanout::SharedMessage;
 use crate::lifecycle::{CloseReason, SubscribeOptions, SubscriptionEnd, TopicInfo};
 use crate::registry::{Registry, SubscribeMode, SubscriberId};
 
@@ -214,6 +215,7 @@ impl BrokerHandle {
         }
         let subscription = self.registry.subscribe(&topic, mode).await?;
         crate::metrics::subscription_opened(topic.as_str());
+        let delivered = crate::metrics::delivered_counter(topic.as_str(), Uuid::new_v4());
         let id = subscription.id;
         let class = subscription.class;
         let cursor = Cursor::new(
@@ -230,7 +232,7 @@ impl BrokerHandle {
             end: None,
             registry: Arc::clone(&self.registry),
             cancel: self.cancel.clone(),
-            metric_label: Uuid::new_v4(),
+            delivered,
         })
     }
 
@@ -399,8 +401,8 @@ pub struct LocalSubscription {
     end: Option<SubscriptionEnd>,
     registry: Arc<Registry>,
     cancel: CancellationToken,
-    /// Labels this subscriber in `messages_delivered_total`.
-    metric_label: Uuid,
+    /// This subscriber's `messages_delivered_total` series, resolved once.
+    delivered: metrics::Counter,
 }
 
 impl std::fmt::Debug for LocalSubscription {
@@ -437,8 +439,8 @@ impl LocalSubscription {
         };
         match next {
             Next::Message(message) => {
-                crate::metrics::message_delivered(self.topic.as_str(), self.metric_label);
-                Some(Arc::try_unwrap(message).unwrap_or_else(|shared| (*shared).clone()))
+                self.delivered.increment(1);
+                Some(SharedMessage::into_message(message))
             }
             Next::End(end) => {
                 self.end = end;

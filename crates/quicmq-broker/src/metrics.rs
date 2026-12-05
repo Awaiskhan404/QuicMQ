@@ -49,15 +49,18 @@ pub fn message_published(topic: &str) {
     metrics::counter!("messages_published_total", "topic" => topic.to_owned()).increment(1);
 }
 
-/// Records that a message on `topic` was delivered to the subscriber identified
-/// by `connection_id`.
-pub fn message_delivered(topic: &str, connection_id: Uuid) {
+/// The `messages_delivered_total` series for deliveries on `topic` to the
+/// subscriber identified by `connection_id`.
+///
+/// Resolved once per subscription and incremented per delivery, so the
+/// fan-out path does not build label strings or look the series up for every
+/// message it delivers.
+pub fn delivered_counter(topic: &str, connection_id: Uuid) -> metrics::Counter {
     metrics::counter!(
         "messages_delivered_total",
         "topic" => topic.to_owned(),
         "subscriber_id" => connection_id.to_string(),
     )
-    .increment(1);
 }
 
 /// Records that a message on `topic` expired (TTL elapsed before delivery).

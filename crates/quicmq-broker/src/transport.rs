@@ -15,7 +15,8 @@
 //! Keeping these as enums rather than trait objects keeps the per-frame hot
 //! path free of boxing.
 
-use quicmq_core::codec::{read_frame_with_limit, write_frame};
+use bytes::Bytes;
+use quicmq_core::codec::{encode_frame, read_frame_with_limit};
 use quicmq_core::{Frame, ProtocolError};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -55,6 +56,65 @@ impl std::fmt::Display for TransportKind {
     }
 }
 
+/// One frame on its way to a client.
+pub(crate) enum Outbound {
+    /// A frame still to be encoded.
+    Frame(Frame),
+    /// A frame already encoded: a `DELIVER` whose bytes every subscriber of
+    /// the message shares ([`crate::fanout`]).
+    Encoded(Bytes),
+}
+
+impl Outbound {
+    /// The frame's wire bytes.
+    pub(crate) fn into_bytes(self) -> Bytes {
+        match self {
+            Outbound::Frame(frame) => encode_frame(&frame),
+            Outbound::Encoded(bytes) => bytes,
+        }
+    }
+}
+
+/// The sending side of a connection's (or one subscription's) outbound
+/// frame channel.
+#[derive(Clone)]
+pub(crate) struct FrameSender(mpsc::Sender<Outbound>);
+
+/// The receiving side of a [`FrameSender`]'s channel.
+pub(crate) type FrameReceiver = mpsc::Receiver<Outbound>;
+
+/// The channel's receiver has gone: the writer stopped.
+#[derive(Debug)]
+pub(crate) struct WriterGone;
+
+impl FrameSender {
+    /// A bounded outbound channel.
+    pub(crate) fn channel(capacity: usize) -> (Self, FrameReceiver) {
+        let (tx, rx) = mpsc::channel(capacity.max(1));
+        (Self(tx), rx)
+    }
+
+    /// Queues `frame`, waiting for room.
+    pub(crate) async fn send(&self, frame: Frame) -> Result<(), WriterGone> {
+        self.0
+            .send(Outbound::Frame(frame))
+            .await
+            .map_err(|_| WriterGone)
+    }
+
+    /// Queues an already encoded frame, waiting for room.
+    pub(crate) async fn send_encoded(&self, bytes: Bytes) -> Result<(), WriterGone> {
+        self.0
+            .send(Outbound::Encoded(bytes))
+            .await
+            .map_err(|_| WriterGone)
+    }
+
+    async fn send_outbound(&self, outbound: Outbound) -> Result<(), WriterGone> {
+        self.0.send(outbound).await.map_err(|_| WriterGone)
+    }
+}
+
 /// Reads inbound frames from a connection's control channel.
 pub(crate) enum ControlReader {
     /// The receive half of the client's QUIC control stream.
@@ -81,7 +141,7 @@ pub(crate) enum DeliveryOpener {
     /// Opens a fresh unidirectional QUIC stream per subscription.
     Quic(quinn::Connection),
     /// Hands every subscription the connection's single outbound channel.
-    Shared(mpsc::Sender<Frame>),
+    Shared(FrameSender),
 }
 
 impl DeliveryOpener {
@@ -101,15 +161,15 @@ pub(crate) enum DeliverySink {
     /// A dedicated unidirectional QUIC stream.
     Quic(quinn::SendStream),
     /// The connection's shared outbound channel (WebSocket).
-    Shared(mpsc::Sender<Frame>),
+    Shared(FrameSender),
 }
 
 impl DeliverySink {
     /// Writes one frame. An error means the sink is gone for good.
-    async fn write(&mut self, frame: Frame) -> Result<(), ProtocolError> {
+    async fn write(&mut self, outbound: Outbound) -> Result<(), ProtocolError> {
         match self {
-            DeliverySink::Quic(send) => write_frame(send, &frame).await,
-            DeliverySink::Shared(out_tx) => out_tx.send(frame).await.map_err(|_| {
+            DeliverySink::Quic(send) => write_chunk(send, outbound.into_bytes()).await,
+            DeliverySink::Shared(out_tx) => out_tx.send_outbound(outbound).await.map_err(|_| {
                 ProtocolError::Io(std::io::Error::new(
                     std::io::ErrorKind::BrokenPipe,
                     "connection writer has stopped",
@@ -135,7 +195,7 @@ impl DeliverySink {
 /// it, in order, until the channel closes or `cancel` fires.
 pub(crate) async fn delivery_writer_task(
     mut sink: DeliverySink,
-    mut delivery_rx: mpsc::Receiver<Frame>,
+    mut delivery_rx: FrameReceiver,
     cancel: CancellationToken,
 ) {
     loop {
@@ -169,10 +229,10 @@ pub(crate) async fn delivery_writer_task(
 /// wait and aborts a writer whose peer does not read.
 pub(crate) async fn quic_control_writer_task(
     mut send: quinn::SendStream,
-    mut out_rx: mpsc::Receiver<Frame>,
+    mut out_rx: FrameReceiver,
 ) {
-    while let Some(frame) = out_rx.recv().await {
-        if let Err(e) = write_frame(&mut send, &frame).await {
+    while let Some(outbound) = out_rx.recv().await {
+        if let Err(e) = write_chunk(&mut send, outbound.into_bytes()).await {
             debug!(error = %e, "control write failed; ending writer");
             return;
         }
@@ -184,6 +244,14 @@ pub(crate) async fn quic_control_writer_task(
     // yet acknowledged.
     let _ = send.finish();
     let _ = tokio::time::timeout(FINISH_LINGER, send.stopped()).await;
+}
+
+/// Writes `bytes` to a QUIC stream without copying them: the stream keeps a
+/// reference to the buffer until the peer acknowledges it.
+async fn write_chunk(send: &mut quinn::SendStream, bytes: Bytes) -> Result<(), ProtocolError> {
+    send.write_chunk(bytes)
+        .await
+        .map_err(|e| ProtocolError::Io(std::io::Error::from(e)))
 }
 
 /// Returns `true` if an I/O error from the frame reader means the connection

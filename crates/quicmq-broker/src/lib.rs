@@ -26,6 +26,7 @@ mod control;
 mod cursor;
 mod delivery;
 mod error;
+mod fanout;
 mod handle;
 mod hooks;
 mod lifecycle;

@@ -34,7 +34,7 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use quicmq_core::codec::MAX_FRAME_PAYLOAD;
-use quicmq_core::{ErrorCode, Frame, Message, MessageId, ProtocolError, TopicName};
+use quicmq_core::{ErrorCode, Frame, MessageId, ProtocolError, TopicName};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info_span, warn, Instrument};
@@ -46,6 +46,7 @@ use crate::control::{ConnCommand, ConnectionRegistry, COMMAND_CAPACITY};
 use crate::cursor::{Cursor, Next};
 use crate::delivery::DeliveryClass;
 use crate::error::BrokerError;
+use crate::fanout::SharedMessage;
 use crate::hooks::Hooks;
 use crate::lifecycle::CloseReason;
 use crate::metrics::{self as broker_metrics};
@@ -53,7 +54,7 @@ use crate::rate_limit::PublishRateLimiter;
 use crate::registry::{Registry, SubscribeMode, SubscriberId};
 use crate::transport::{
     delivery_writer_task, is_disconnect, quic_control_writer_task, ControlReader, DeliveryOpener,
-    TransportKind,
+    FrameSender, TransportKind,
 };
 use crate::websocket::CloseCell;
 
@@ -140,7 +141,7 @@ struct Session {
     /// Inbound frames from the client.
     reader: ControlReader,
     /// Outbound control frames, drained by `writer`.
-    out_tx: mpsc::Sender<Frame>,
+    out_tx: FrameSender,
     /// The task owning the control channel's send side.
     writer: tokio::task::JoinHandle<()>,
     /// Opens one delivery sink per subscription.
@@ -225,7 +226,7 @@ struct Subscription {
     topic: TopicName,
     /// Feeds the topic's dedicated unidirectional delivery stream. Both the
     /// live forwarder and `REPLAY` send `DELIVER` frames here.
-    delivery_tx: mpsc::Sender<Frame>,
+    delivery_tx: FrameSender,
     /// The live-fan-out forwarder task.
     forwarder: tokio::task::JoinHandle<()>,
     /// The task owning the uni `SendStream`.
@@ -368,7 +369,7 @@ impl ConnectionHandler {
 
         // A writer task owns the control send stream; the command loop and
         // PING/PONG/ERROR replies write by sending frames down this channel.
-        let (out_tx, out_rx) = mpsc::channel::<Frame>(CONTROL_CAPACITY);
+        let (out_tx, out_rx) = FrameSender::channel(CONTROL_CAPACITY);
         // The writer is not tied to the connection's token: it stops when the
         // channel closes, after flushing a final GOAWAY or ERROR (bounded by
         // `finish`).
@@ -428,7 +429,7 @@ impl ConnectionHandler {
             let auth_deadline = self.auth_deadline();
 
             let (sink, stream) = ws.split();
-            let (out_tx, out_rx) = mpsc::channel::<Frame>(CONTROL_CAPACITY);
+            let (out_tx, out_rx) = FrameSender::channel(CONTROL_CAPACITY);
             let close = CloseCell::default();
             let writer = tokio::spawn(crate::websocket::writer_task(
                 sink,
@@ -591,7 +592,7 @@ impl ConnectionHandler {
     /// [`WRITER_DRAIN_TIMEOUT`] — and stops every task this connection spawned.
     async fn finish(
         &self,
-        out_tx: mpsc::Sender<Frame>,
+        out_tx: FrameSender,
         deliveries: DeliveryOpener,
         mut writer: tokio::task::JoinHandle<()>,
     ) {
@@ -662,7 +663,7 @@ impl ConnectionHandler {
     async fn command_loop(
         &self,
         reader: &mut ControlReader,
-        out_tx: &mpsc::Sender<Frame>,
+        out_tx: &FrameSender,
         deliveries: &DeliveryOpener,
         state: &mut ConnState,
     ) -> Result<LoopExit, ConnError> {
@@ -780,7 +781,7 @@ impl ConnectionHandler {
     async fn handle_frame(
         &self,
         frame: Frame,
-        out_tx: &mpsc::Sender<Frame>,
+        out_tx: &FrameSender,
         deliveries: &DeliveryOpener,
         state: &mut ConnState,
     ) -> Result<(), ConnError> {
@@ -799,7 +800,7 @@ impl ConnectionHandler {
     async fn dispatch_frame(
         &self,
         frame: Frame,
-        out_tx: &mpsc::Sender<Frame>,
+        out_tx: &FrameSender,
         deliveries: &DeliveryOpener,
         state: &mut ConnState,
     ) -> Result<(), ConnError> {
@@ -927,7 +928,7 @@ impl ConnectionHandler {
     async fn handle_subscribe(
         &self,
         topic: TopicName,
-        out_tx: &mpsc::Sender<Frame>,
+        out_tx: &FrameSender,
         deliveries: &DeliveryOpener,
         state: &mut ConnState,
     ) -> Result<(), ConnError> {
@@ -1010,20 +1011,21 @@ impl ConnectionHandler {
             DeliveryClass::Durable => DELIVERY_CAPACITY,
             DeliveryClass::Ephemeral => EPHEMERAL_DELIVERY_CAPACITY,
         };
-        let (delivery_tx, delivery_rx) = mpsc::channel::<Frame>(capacity);
+        let (delivery_tx, delivery_rx) = FrameSender::channel(capacity);
         let writer = tokio::spawn(delivery_writer_task(
             sink,
             delivery_rx,
             self.cancel.child_token(),
         ));
         let subscriber_id = subscription.id;
+        let delivered = broker_metrics::delivered_counter(topic.as_str(), self.connection_id);
         let cursor = Cursor::new(
             subscription,
             Arc::clone(&self.ctx.registry),
             topic.clone(),
             resume_after,
         );
-        // The forwarder records each live delivery against this connection's id
+        // The forwarder records each delivery against this connection's id
         // (the `subscriber_id` metric label), so per-subscriber delivery rates
         // are visible.
         let forwarder = tokio::spawn(forwarder_task(
@@ -1032,7 +1034,7 @@ impl ConnectionHandler {
             ForwarderSetup {
                 topic: topic.clone(),
                 subscriber_id,
-                connection_id: self.connection_id,
+                delivered,
                 request_scoped: opening.is_some(),
                 opening,
                 ended: state.ended_tx.clone(),
@@ -1061,7 +1063,7 @@ impl ConnectionHandler {
     async fn handle_publish(
         &self,
         publish: PublishRequest,
-        out_tx: &mpsc::Sender<Frame>,
+        out_tx: &FrameSender,
         state: &mut ConnState,
     ) -> Result<(), ConnError> {
         let PublishRequest {
@@ -1162,7 +1164,7 @@ impl ConnectionHandler {
         request_id: u32,
         topic: TopicName,
         resume_after: Option<MessageId>,
-        out_tx: &mpsc::Sender<Frame>,
+        out_tx: &FrameSender,
         deliveries: &DeliveryOpener,
         state: &mut ConnState,
     ) -> Result<(), ConnError> {
@@ -1232,7 +1234,7 @@ impl ConnectionHandler {
         &self,
         request_id: u32,
         topic: TopicName,
-        out_tx: &mpsc::Sender<Frame>,
+        out_tx: &FrameSender,
         state: &mut ConnState,
     ) {
         debug!(request_id, "unsubscribe");
@@ -1271,7 +1273,7 @@ impl ConnectionHandler {
         &self,
         topic: TopicName,
         from: MessageId,
-        out_tx: &mpsc::Sender<Frame>,
+        out_tx: &FrameSender,
         principal: &Principal,
         subscriptions: &HashMap<TopicName, Subscription>,
     ) -> Result<(), ConnError> {
@@ -1343,8 +1345,8 @@ impl ConnectionHandler {
 struct ForwarderSetup {
     topic: TopicName,
     subscriber_id: SubscriberId,
-    /// Labels `messages_delivered_total`.
-    connection_id: Uuid,
+    /// This subscription's `messages_delivered_total` series.
+    delivered: metrics::Counter,
     /// Whether the subscription was made with `SUBSCRIBE_REQ`, so its client
     /// understands `SUBSCRIBE_OK` and `SUBSCRIPTION_END`.
     request_scoped: bool,
@@ -1367,7 +1369,7 @@ struct ForwarderSetup {
 /// received them.
 async fn forwarder_task(
     mut cursor: Cursor,
-    delivery_tx: mpsc::Sender<Frame>,
+    delivery_tx: FrameSender,
     setup: ForwarderSetup,
     cancel: CancellationToken,
 ) {
@@ -1384,7 +1386,7 @@ async fn forwarder_task(
         };
         match next {
             Next::Message(message) => {
-                if !forward(&delivery_tx, message, setup.connection_id).await {
+                if !forward(&delivery_tx, &message, &setup.delivered).await {
                     return;
                 }
             }
@@ -1415,26 +1417,19 @@ async fn forwarder_task(
     }
 }
 
-/// Encodes `message` as a `DELIVER` frame and sends it on the delivery channel,
-/// recording the delivery metric. Returns `false` if the channel is closed
-/// (the stream is gone), signalling the forwarder to stop.
+/// Sends `message`'s `DELIVER` frame on the delivery channel and records the
+/// delivery. The frame is encoded once per message and its bytes shared by
+/// every subscriber ([`SharedMessage::frame`], RT-8). Returns `false` if the
+/// channel is closed (the stream is gone), signalling the forwarder to stop.
 async fn forward(
-    delivery_tx: &mpsc::Sender<Frame>,
-    message: Arc<Message>,
-    connection_id: Uuid,
+    delivery_tx: &FrameSender,
+    message: &SharedMessage,
+    delivered: &metrics::Counter,
 ) -> bool {
-    let topic = message.topic.clone();
-    let frame = Frame::Deliver {
-        msg_id: message.id,
-        topic: message.topic.clone(),
-        content_type: message.content_type,
-        priority: message.priority,
-        payload: message.payload.clone(),
-    };
-    if delivery_tx.send(frame).await.is_err() {
+    if delivery_tx.send_encoded(message.frame()).await.is_err() {
         return false;
     }
-    broker_metrics::message_delivered(topic.as_str(), connection_id);
+    delivered.increment(1);
     true
 }
 
@@ -1447,7 +1442,7 @@ async fn forward(
 async fn replay_task(
     mut reader: quicmq_wal::WalReader,
     from: MessageId,
-    delivery_tx: mpsc::Sender<Frame>,
+    delivery_tx: FrameSender,
     cancel: CancellationToken,
 ) {
     let stream = match reader.read_from(from).await {
@@ -1506,7 +1501,7 @@ async fn acquire_publish_permit(limiter: &mut PublishRateLimiter) -> bool {
 
 /// Reports an authorization denial to the client and records it.
 async fn deny(
-    out_tx: &mpsc::Sender<Frame>,
+    out_tx: &FrameSender,
     operation: &'static str,
     topic: &TopicName,
     denied: &crate::hooks::Denied,
@@ -1528,7 +1523,7 @@ async fn deny(
 /// client predating request-scoped frames can decode
 /// ([`ErrorCode::for_legacy_client`]).
 async fn send_error(
-    out_tx: &mpsc::Sender<Frame>,
+    out_tx: &FrameSender,
     code: ErrorCode,
     message: String,
     request_id: Option<u32>,
@@ -1606,13 +1601,14 @@ enum ConnError {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use quicmq_core::{ContentType, MessageId, Priority, TopicName};
+    use quicmq_core::{ContentType, Message, MessageId, Priority, TopicName};
 
     use super::*;
     use crate::registry::PriorityReceiver;
+    use crate::transport::Outbound;
 
-    fn message(id: u64, priority: Priority, body: &'static [u8]) -> Arc<Message> {
-        Arc::new(Message::new(
+    fn message(id: u64, priority: Priority, body: &'static [u8]) -> Arc<SharedMessage> {
+        SharedMessage::new(Message::new(
             MessageId(id),
             TopicName::new("t").expect("valid topic"),
             ContentType::Raw,
@@ -1622,12 +1618,21 @@ mod tests {
         ))
     }
 
+    /// The payload of an outbound `DELIVER`, or `None` for any other frame.
+    fn delivered_payload(outbound: Outbound) -> Option<Bytes> {
+        let mut wire = outbound.into_bytes();
+        match quicmq_core::codec::decode_frame_from(&mut wire, MAX_FRAME_PAYLOAD) {
+            Ok(Frame::Deliver { payload, .. }) => Some(payload),
+            _ => None,
+        }
+    }
+
     /// Builds a [`PriorityReceiver`] plus the four senders feeding it, so a test
     /// can pre-load the channels before running the forwarder.
     #[allow(clippy::type_complexity)]
     fn priority_channels() -> (
         PriorityReceiver,
-        [tokio::sync::mpsc::Sender<Arc<Message>>; 4],
+        [tokio::sync::mpsc::Sender<Arc<SharedMessage>>; 4],
     ) {
         let (crit_tx, crit_rx) = mpsc::channel(64);
         let (high_tx, high_rx) = mpsc::channel(64);
@@ -1648,7 +1653,7 @@ mod tests {
     /// the `DELIVER` frames it produced, in delivery order. The senders are
     /// dropped first so the forwarder drains the buffered messages and then ends.
     async fn drain(rx: PriorityReceiver) -> Vec<Bytes> {
-        let (delivery_tx, mut delivery_rx) = mpsc::channel::<Frame>(64);
+        let (delivery_tx, mut delivery_rx) = FrameSender::channel(64);
         let (ended, _ended_rx) = mpsc::channel(1);
         let cancel = CancellationToken::new();
         // The forwarder ends once every channel is closed and drained.
@@ -1658,7 +1663,7 @@ mod tests {
             ForwarderSetup {
                 topic: TopicName::new("t").expect("valid topic"),
                 subscriber_id: SubscriberId::for_tests(0),
-                connection_id: Uuid::nil(),
+                delivered: metrics::Counter::noop(),
                 request_scoped: false,
                 opening: None,
                 ended,
@@ -1667,12 +1672,51 @@ mod tests {
         )
         .await;
         let mut out = Vec::new();
-        while let Ok(frame) = delivery_rx.try_recv() {
-            if let Frame::Deliver { payload, .. } = frame {
+        while let Ok(outbound) = delivery_rx.try_recv() {
+            if let Some(payload) = delivered_payload(outbound) {
                 out.push(payload);
             }
         }
         out
+    }
+
+    /// Two subscriptions to the same message write the same encoded bytes:
+    /// the `DELIVER` frame is encoded once and shared (RT-8).
+    #[tokio::test]
+    async fn subscribers_of_one_message_share_its_encoded_frame() {
+        let shared = message(1, Priority::Normal, b"fan-out");
+        let mut frames = Vec::new();
+        for _ in 0..2 {
+            let (rx, tx) = priority_channels();
+            tx[2].send(Arc::clone(&shared)).await.expect("queue");
+            drop(tx);
+            let (delivery_tx, mut delivery_rx) = FrameSender::channel(4);
+            let (ended, _ended_rx) = mpsc::channel(1);
+            forwarder_task(
+                Cursor::plain(rx.into()),
+                delivery_tx,
+                ForwarderSetup {
+                    topic: TopicName::new("t").expect("valid topic"),
+                    subscriber_id: SubscriberId::for_tests(0),
+                    delivered: metrics::Counter::noop(),
+                    request_scoped: false,
+                    opening: None,
+                    ended,
+                },
+                CancellationToken::new(),
+            )
+            .await;
+            match delivery_rx.try_recv() {
+                Ok(Outbound::Encoded(bytes)) => frames.push(bytes),
+                Ok(Outbound::Frame(frame)) => panic!("expected shared bytes, got {frame:?}"),
+                Err(e) => panic!("nothing delivered: {e}"),
+            }
+        }
+        assert_eq!(frames[0].as_ptr(), frames[1].as_ptr());
+        assert_eq!(
+            delivered_payload(Outbound::Encoded(frames[0].clone())),
+            Some(Bytes::from_static(b"fan-out"))
+        );
     }
 
     #[tokio::test]
