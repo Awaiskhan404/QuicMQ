@@ -885,7 +885,8 @@ impl ConnectionHandler {
             | Frame::UnsubscribeOk { .. }
             | Frame::PublishOk { .. }
             | Frame::SubscriptionEnd { .. }
-            | Frame::GoAway { .. } => {
+            | Frame::GoAway { .. }
+            | Frame::Resync { .. } => {
                 let _ = out_tx
                     .send(Frame::Error {
                         code: ErrorCode::MalformedFrame,
@@ -1582,7 +1583,8 @@ fn frame_topic(frame: &Frame) -> &str {
         | Frame::Unsubscribe { topic, .. }
         | Frame::UnsubscribeOk { topic, .. }
         | Frame::PublishReq { topic, .. }
-        | Frame::SubscriptionEnd { topic, .. } => topic.as_str(),
+        | Frame::SubscriptionEnd { topic, .. }
+        | Frame::Resync { topic, .. } => topic.as_str(),
         Frame::Error { .. }
         | Frame::Ping
         | Frame::Pong

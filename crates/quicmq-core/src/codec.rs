@@ -19,10 +19,10 @@ use crate::error::{ErrorCode, ProtocolError};
 use crate::frame::{
     Frame, SUBSCRIBE_FLAG_RESUME, SUBSCRIBE_OK_FLAG_EPHEMERAL, TYPE_ACK, TYPE_AUTH, TYPE_AUTH_OK,
     TYPE_DELIVER, TYPE_ERROR, TYPE_GOAWAY, TYPE_PING, TYPE_PONG, TYPE_PUBLISH, TYPE_PUBLISH_OK,
-    TYPE_PUBLISH_REQ, TYPE_REPLAY, TYPE_SUBSCRIBE, TYPE_SUBSCRIBE_OK, TYPE_SUBSCRIBE_REQ,
-    TYPE_SUBSCRIPTION_END, TYPE_UNSUBSCRIBE, TYPE_UNSUBSCRIBE_OK,
+    TYPE_PUBLISH_REQ, TYPE_REPLAY, TYPE_RESYNC, TYPE_SUBSCRIBE, TYPE_SUBSCRIBE_OK,
+    TYPE_SUBSCRIBE_REQ, TYPE_SUBSCRIPTION_END, TYPE_UNSUBSCRIBE, TYPE_UNSUBSCRIBE_OK,
 };
-use crate::message::MessageId;
+use crate::message::{Message, MessageId};
 use crate::priority::Priority;
 use crate::topic::TopicName;
 
@@ -150,6 +150,10 @@ pub fn encode_frame(frame: &Frame) -> Bytes {
             payload.put_u16(*code);
             put_short_string(&mut payload, reason);
         }
+        Frame::Resync { topic, dropped } => {
+            put_topic(&mut payload, topic);
+            payload.put_u64(*dropped);
+        }
         Frame::Ack { msg_id } => {
             payload.put_u64(msg_id.as_u64());
         }
@@ -173,6 +177,33 @@ pub fn encode_frame(frame: &Frame) -> Bytes {
     out.put_u32(payload.len() as u32);
     out.put_u8(frame.type_byte());
     out.put_slice(&payload);
+    out.freeze()
+}
+
+/// Encodes the `DELIVER` frame for `message` in a single allocation.
+///
+/// The result is byte-for-byte what [`encode_frame`] produces for the
+/// equivalent [`Frame::Deliver`], but built straight into one exactly sized
+/// buffer (no intermediate payload buffer, one copy of the payload). A broker
+/// fanning a message out to many subscribers encodes it once with this and
+/// writes the same [`Bytes`] to every subscriber: cloning `Bytes` only bumps
+/// a reference count.
+pub fn encode_deliver(message: &Message) -> Bytes {
+    let topic = message.topic.as_str().as_bytes();
+    // msg_id + topic length prefix + topic + content type + priority + payload.
+    let body_len = 8 + 2 + topic.len() + 2 + message.payload.len();
+    let mut out = BytesMut::with_capacity(FRAME_HEADER_LEN + body_len);
+    // A frame body longer than u32::MAX cannot be framed at all; payloads are
+    // capped far below that by the broker, so this never saturates in practice.
+    out.put_u32(u32::try_from(body_len).unwrap_or(u32::MAX));
+    out.put_u8(TYPE_DELIVER);
+    out.put_u64(message.id.as_u64());
+    // A `TopicName` is at most 255 bytes, so this cast never truncates.
+    out.put_u16(topic.len() as u16);
+    out.put_slice(topic);
+    out.put_u8(message.content_type.as_u8());
+    out.put_u8(message.priority.as_u8());
+    out.put_slice(&message.payload);
     out.freeze()
 }
 
@@ -424,6 +455,15 @@ pub fn decode_frame(type_byte: u8, mut payload: Bytes) -> Result<Frame, Protocol
             let code = payload.get_u16();
             let reason = get_short_string(&mut payload)?;
             Ok(Frame::GoAway { code, reason })
+        }
+        TYPE_RESYNC => {
+            let topic = get_topic(&mut payload)?;
+            if payload.remaining() < 8 {
+                return Err(ProtocolError::Malformed("RESYNC dropped count truncated"));
+            }
+            let dropped = payload.get_u64();
+            // Any remaining bytes are reserved for future extensions.
+            Ok(Frame::Resync { topic, dropped })
         }
         TYPE_PING => {
             if payload.has_remaining() {
@@ -818,9 +858,85 @@ mod tests {
                 code: ErrorCode::ShuttingDown.as_u16(),
                 reason: String::new(),
             },
+            Frame::Resync {
+                topic: topic("room.1.chat"),
+                dropped: 37,
+            },
+            Frame::Resync {
+                topic: topic("a"),
+                dropped: u64::MAX,
+            },
         ];
         for frame in frames {
             assert_eq!(roundtrip(frame.clone()).await, frame, "{}", frame.name());
+        }
+    }
+
+    #[test]
+    fn resync_wire_layout_and_reserved_tail() {
+        let encoded = encode_frame(&Frame::Resync {
+            topic: topic("ab"),
+            dropped: 5,
+        });
+        let mut expected = vec![0, 0, 0, 12, TYPE_RESYNC];
+        expected.extend_from_slice(&[0, 2, b'a', b'b']);
+        expected.extend_from_slice(&5u64.to_be_bytes());
+        assert_eq!(&encoded[..], &expected[..]);
+        // Trailing bytes are reserved and ignored.
+        let mut body = BytesMut::from(&encoded[FRAME_HEADER_LEN..]);
+        body.put_u32(0xFFFF_FFFF);
+        assert_eq!(
+            decode_frame(TYPE_RESYNC, body.freeze()).expect("decodes"),
+            Frame::Resync {
+                topic: topic("ab"),
+                dropped: 5,
+            }
+        );
+        let err = decode_frame(
+            TYPE_RESYNC,
+            Bytes::from_static(&[0, 2, b'a', b'b', 0, 0, 1]),
+        )
+        .expect_err("a truncated count must not decode");
+        assert!(matches!(err, ProtocolError::Malformed(_)), "{err:?}");
+    }
+
+    #[test]
+    fn encode_deliver_matches_encode_frame() {
+        let long_topic = "t".repeat(crate::topic::MAX_TOPIC_BYTES);
+        let cases = [
+            (0u64, "a", ContentType::Raw, Priority::Low, Bytes::new()),
+            (
+                42,
+                "room.0193a6d2.chat",
+                ContentType::Protobuf,
+                Priority::Normal,
+                Bytes::from_static(b"hello"),
+            ),
+            (
+                u64::MAX,
+                long_topic.as_str(),
+                ContentType::Json,
+                Priority::Critical,
+                Bytes::from(vec![7u8; 16 * 1024]),
+            ),
+        ];
+        for (id, name, content_type, priority, payload) in cases {
+            let message = Message::new(
+                MessageId(id),
+                topic(name),
+                content_type,
+                priority,
+                payload.clone(),
+                123,
+            );
+            let expected = encode_frame(&Frame::Deliver {
+                msg_id: MessageId(id),
+                topic: topic(name),
+                content_type,
+                priority,
+                payload,
+            });
+            assert_eq!(encode_deliver(&message), expected, "message {id}");
         }
     }
 

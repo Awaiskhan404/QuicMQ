@@ -60,6 +60,19 @@
 //! The broker sends these frames only to clients that use them: a connection
 //! that never sends a request-scoped frame sees exactly the protocol it saw
 //! before, so existing clients keep working unchanged.
+//!
+//! # Slow consumers
+//!
+//! ```text
+//! RESYNC            [u16 topic_len][topic][u64 dropped]                              (broker -> client)
+//! ```
+//!
+//! A subscriber of an ephemeral topic that cannot keep up loses messages
+//! rather than slowing the topic down. A request-scoped subscription is told
+//! where: `RESYNC` travels on the subscription's delivery stream in place of
+//! the `dropped` messages it lost, so the application knows to fetch the
+//! current state from wherever it keeps it. The subscription stays live.
+//! Bytes after `dropped` are reserved and ignored by decoders.
 
 use bytes::Bytes;
 
@@ -105,6 +118,8 @@ pub const TYPE_PUBLISH_OK: u8 = 0x10;
 pub const TYPE_SUBSCRIPTION_END: u8 = 0x11;
 /// Frame type byte for `GOAWAY`.
 pub const TYPE_GOAWAY: u8 = 0x12;
+/// Frame type byte for `RESYNC`.
+pub const TYPE_RESYNC: u8 = 0x13;
 
 /// `SUBSCRIBE_REQ` flag: resume after `after_id` instead of starting live.
 pub const SUBSCRIBE_FLAG_RESUME: u8 = 0x01;
@@ -288,6 +303,17 @@ pub enum Frame {
         /// A human-readable reason.
         reason: String,
     },
+    /// The subscriber of an ephemeral topic fell behind and `dropped`
+    /// messages were discarded at this point of its subscription (created
+    /// with `SUBSCRIBE_REQ`). Sent on the subscription's delivery stream in
+    /// place of the lost messages; the subscription stays live. The
+    /// application should refresh whatever state the topic carries.
+    Resync {
+        /// The topic whose subscriber lost messages.
+        topic: TopicName,
+        /// How many messages were dropped since the previous delivery.
+        dropped: u64,
+    },
 }
 
 impl Frame {
@@ -327,6 +353,7 @@ impl Frame {
             Frame::PublishOk { .. } => TYPE_PUBLISH_OK,
             Frame::SubscriptionEnd { .. } => TYPE_SUBSCRIPTION_END,
             Frame::GoAway { .. } => TYPE_GOAWAY,
+            Frame::Resync { .. } => TYPE_RESYNC,
         }
     }
 
@@ -352,6 +379,7 @@ impl Frame {
             Frame::PublishOk { .. } => "PUBLISH_OK",
             Frame::SubscriptionEnd { .. } => "SUBSCRIPTION_END",
             Frame::GoAway { .. } => "GOAWAY",
+            Frame::Resync { .. } => "RESYNC",
         }
     }
 }
