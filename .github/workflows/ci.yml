@@ -40,6 +40,7 @@ jobs:
             --skip metrics_endpoint_ \
             --skip published_counter_ \
             --skip delivered_counter_ \
+            --skip dropped_counter_ \
             --skip active_connections_gauge_
 
       # Metrics tests share a process-global Prometheus recorder and are

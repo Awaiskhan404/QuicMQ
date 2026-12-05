@@ -38,3 +38,7 @@ harness = false
 [[bench]]
 name = "broker_publish_throughput"
 harness = false
+
+[[bench]]
+name = "fanout_encode"
+harness = false

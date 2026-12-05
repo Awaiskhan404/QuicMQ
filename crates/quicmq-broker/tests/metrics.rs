@@ -15,15 +15,17 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use bytes::Bytes;
-use quicmq_broker::{Broker, BrokerConfig};
+use quicmq_broker::{Broker, BrokerConfig, BrokerHandle, DeliveryClass, DeliveryClassRules};
 use quicmq_client::{ClientConfig, QuicMQClient};
-use quicmq_core::TopicName;
+use quicmq_core::{TopicName, TopicPattern};
 use tokio::sync::OnceCell;
 
 /// A running broker with metrics enabled, plus the URL of its scrape endpoint.
 struct Harness {
     broker_addr: SocketAddr,
     metrics_url: String,
+    /// In-process access, for tests that need a subscriber that never reads.
+    handle: BrokerHandle,
 }
 
 /// The single shared broker. Installing the metrics recorder is a once-per-
@@ -58,7 +60,7 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 async fn harness() -> &'static Harness {
     HARNESS
         .get_or_init(|| async {
-            let (tx, rx) = tokio::sync::oneshot::channel::<(SocketAddr, String)>();
+            let (tx, rx) = tokio::sync::oneshot::channel::<(SocketAddr, String, BrokerHandle)>();
 
             // The broker's own thread owns its runtime, WAL temp dir, and task
             // for the lifetime of the test binary.
@@ -77,12 +79,20 @@ async fn harness() -> &'static Harness {
                     let mut config = BrokerConfig::new(listen);
                     config.wal_dir = wal_dir.path().to_path_buf();
                     config.metrics_addr = Some(metrics_listen);
+                    // `metrics_eph.*` topics are ephemeral with a tiny queue,
+                    // so drop counting can be exercised deterministically.
+                    config.delivery_classes = DeliveryClassRules::new(DeliveryClass::Durable)
+                        .with_rule(
+                            TopicPattern::new("metrics_eph.*").expect("pattern"),
+                            DeliveryClass::Ephemeral,
+                        );
+                    config.ephemeral_queue_capacity = 2;
 
                     let broker = Broker::bind(config).await.expect("broker binds");
                     let broker_addr = broker.local_addr().expect("local addr");
                     let metrics_url = format!("http://127.0.0.1:{metrics_port}/metrics");
 
-                    tx.send((broker_addr, metrics_url))
+                    tx.send((broker_addr, metrics_url, broker.handle()))
                         .expect("send harness addr");
                     // Run forever; the thread (and its temp WAL dir) lives until
                     // the process exits.
@@ -90,12 +100,13 @@ async fn harness() -> &'static Harness {
                 });
             });
 
-            let (broker_addr, metrics_url) = rx.await.expect("broker reports its address");
+            let (broker_addr, metrics_url, handle) = rx.await.expect("broker reports its address");
             wait_for_endpoint(&metrics_url).await;
 
             Harness {
                 broker_addr,
                 metrics_url,
+                handle,
             }
         })
         .await
@@ -335,4 +346,28 @@ async fn active_connections_gauge_decrements_on_disconnect() {
         after <= peak - 1.0,
         "gauge should fall by at least one on disconnect: peak={peak}, after={after}"
     );
+}
+
+#[tokio::test]
+async fn dropped_counter_counts_ephemeral_overflow() {
+    let _serial = SERIAL.lock().await;
+    let h = harness().await;
+    let t = topic("metrics_eph.overflow");
+
+    // A subscriber that never reads: its two-slot queue overflows on the
+    // third publish and every one after it.
+    let _stalled = h.handle.subscribe(t.clone()).await.expect("subscribe");
+    for i in 0..5u8 {
+        h.handle
+            .publish(t.clone(), Bytes::from(vec![i]))
+            .await
+            .expect("publish");
+    }
+
+    let filters = ["topic=\"metrics_eph.overflow\"", "class=\"ephemeral\""];
+    let body = scrape_until(h, |b| {
+        metric_value(b, "messages_dropped_total", &filters) >= 3.0
+    })
+    .await;
+    assert_eq!(metric_value(&body, "messages_dropped_total", &filters), 3.0);
 }

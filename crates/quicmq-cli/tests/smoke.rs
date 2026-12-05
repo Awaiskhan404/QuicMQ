@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::process::{Command, Stdio};
 
-use quicmq_broker::{Broker, BrokerConfig};
+use quicmq_broker::{Broker, BrokerConfig, WebSocketConfig};
 use tokio_util::sync::CancellationToken;
 
 /// Path to the compiled `quicmq` binary, provided by Cargo for integration
@@ -19,6 +19,20 @@ const BIN: &str = env!("CARGO_BIN_EXE_quicmq");
 /// token. The broker runs on its own multi-thread runtime in a dedicated
 /// thread so the synchronous test body can drive subprocesses freely.
 fn start_broker() -> (SocketAddr, CancellationToken, std::thread::JoinHandle<()>) {
+    let (addr, _ws, cancel, handle) = start_broker_with(false);
+    (addr, cancel, handle)
+}
+
+/// Like [`start_broker`], optionally also serving a `wss://` listener whose
+/// address is returned second.
+fn start_broker_with(
+    websocket: bool,
+) -> (
+    SocketAddr,
+    Option<SocketAddr>,
+    CancellationToken,
+    std::thread::JoinHandle<()>,
+) {
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();
     let cancel = CancellationToken::new();
     let cancel_for_thread = cancel.clone();
@@ -35,21 +49,54 @@ fn start_broker() -> (SocketAddr, CancellationToken, std::thread::JoinHandle<()>
             let listen: SocketAddr = "127.0.0.1:0".parse().expect("addr");
             let mut config = BrokerConfig::new(listen);
             config.wal_dir = wal_dir.path().to_path_buf();
+            if websocket {
+                config.websocket = Some(WebSocketConfig::new(listen));
+            }
             let broker = Broker::bind(config).await.expect("broker binds");
             let addr = broker.local_addr().expect("local addr");
+            let ws_addr = broker.local_websocket_addr().expect("ws addr");
             let shutdown = broker.shutdown_token();
             // Propagate the external cancel into the broker's own token.
             tokio::spawn(async move {
                 cancel_for_thread.cancelled().await;
                 shutdown.cancel();
             });
-            addr_tx.send(addr).expect("send addr");
+            addr_tx.send((addr, ws_addr)).expect("send addr");
             broker.run().await.expect("broker runs");
         });
     });
 
-    let addr = addr_rx.recv().expect("broker reports its address");
-    (addr, cancel, handle)
+    let (addr, ws_addr) = addr_rx.recv().expect("broker reports its address");
+    (addr, ws_addr, cancel, handle)
+}
+
+#[test]
+fn cli_pub_over_websocket_with_token_exits_zero() {
+    let (_quic, ws_addr, cancel, broker_thread) = start_broker_with(true);
+    let ws_addr = ws_addr.expect("websocket listener");
+
+    // `pub` flushes before exiting, so success means the broker received and
+    // acknowledged the publish over the WebSocket transport. The broker has no
+    // authenticator, so the token is acknowledged as the anonymous principal.
+    let status = Command::new(BIN)
+        .args([
+            "--addr",
+            &ws_addr.to_string(),
+            "--transport",
+            "ws",
+            "--token",
+            "any-token",
+            "pub",
+            "orders",
+            "over websocket",
+        ])
+        .stderr(Stdio::null())
+        .status()
+        .expect("spawn quicmq pub");
+    assert!(status.success(), "quicmq pub over ws should exit zero");
+
+    cancel.cancel();
+    broker_thread.join().expect("broker thread joins");
 }
 
 #[test]

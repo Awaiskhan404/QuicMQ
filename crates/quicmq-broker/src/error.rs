@@ -16,6 +16,15 @@ pub enum BrokerError {
         source: std::io::Error,
     },
 
+    /// Binding the WebSocket listener to its address failed.
+    #[error("failed to bind WebSocket listener to {addr}: {source}")]
+    WebSocketBind {
+        /// The address the broker tried to bind.
+        addr: SocketAddr,
+        /// The underlying I/O error.
+        source: std::io::Error,
+    },
+
     /// Generating or loading the TLS certificate failed.
     #[error("TLS configuration error: {0}")]
     Tls(String),
@@ -44,4 +53,28 @@ pub enum BrokerError {
     /// The Prometheus metrics recorder or scrape endpoint failed to start.
     #[error("metrics error: {0}")]
     Metrics(String),
+
+    /// An in-process publish carried a payload over
+    /// [`BrokerConfig::max_payload_bytes`](crate::BrokerConfig).
+    #[error("payload of {size} bytes exceeds limit of {limit}")]
+    PayloadTooLarge {
+        /// The rejected payload's size.
+        size: usize,
+        /// The configured limit.
+        limit: usize,
+    },
+
+    /// The broker has been shut down; in-process operations are refused.
+    #[error("broker has shut down")]
+    ShutDown,
+
+    /// The topic is closed (or was deleted while the operation waited for
+    /// it) and accepts no publishes.
+    #[error("topic {topic} is closed: {reason}")]
+    TopicClosed {
+        /// The topic.
+        topic: String,
+        /// The reason given when it was closed.
+        reason: String,
+    },
 }

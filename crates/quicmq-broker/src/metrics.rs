@@ -10,6 +10,10 @@
 //!
 //! ## Metric catalogue
 //!
+//! The `topic` labels follow [`BrokerConfig::metric_labels`](crate::BrokerConfig):
+//! the full topic name (default), the matching pattern, or none; the
+//! `subscriber_id` label can be turned off there too.
+//!
 //! | name | kind | labels |
 //! |------|------|--------|
 //! | `messages_published_total` | counter | `topic` |
@@ -20,6 +24,15 @@
 //! | `publish_duration_seconds` | histogram | `topic` |
 //! | `wal_append_duration_seconds` | histogram | — |
 //! | `wal_segment_count` | gauge | — |
+//! | `auth_failures_total` | counter | `reason` (`timeout`, `protocol`, `rejected`) |
+//! | `authorization_denials_total` | counter | `operation` (`subscribe`, `publish`, `replay`) |
+//! | `messages_dropped_total` | counter | `topic`, `class` (`durable`, `ephemeral`) |
+//! | `subscription_catch_ups_total` | counter | — |
+//! | `resyncs_sent_total` | counter | — |
+//! | `publish_rate_limited_total` | counter | `scope` (`principal`, `principal and topic`, `topic`) |
+//! | `oversized_frames_total` | counter | — |
+//! | `topic_lifecycle_total` | counter | `action` (`created`, `closed`, `deleted`, `released`) |
+//! | `connections_closed_by_embedder_total` | counter | — |
 //!
 //! `wal_append_duration_seconds` and `wal_segment_count` are emitted by the
 //! `quicmq-wal` crate; the rest are emitted here.
@@ -33,25 +46,58 @@ use axum::routing::get;
 use axum::Router;
 use metrics_exporter_prometheus::PrometheusHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::info;
 use uuid::Uuid;
 
+use metrics::Label;
+
+use crate::config::{MetricLabels, TopicLabels};
 use crate::error::BrokerError;
 
-/// Records that a message was published to `topic`.
-pub fn message_published(topic: &str) {
-    metrics::counter!("messages_published_total", "topic" => topic.to_owned()).increment(1);
+/// The label a grouped topic gets when no pattern matches it.
+const OTHER_TOPICS: &str = "other";
+
+/// The labels a topic-labelled metric gets for `topic` under `policy`.
+fn topic_labels(policy: &MetricLabels, topic: &str) -> Vec<Label> {
+    match &policy.topics {
+        TopicLabels::Full => vec![Label::new("topic", topic.to_owned())],
+        TopicLabels::Grouped(patterns) => {
+            let group = quicmq_core::TopicName::new(topic).ok().and_then(|name| {
+                patterns
+                    .iter()
+                    .find(|pattern| pattern.matches(&name))
+                    .map(|pattern| pattern.as_str().to_owned())
+            });
+            vec![Label::new(
+                "topic",
+                group.unwrap_or_else(|| OTHER_TOPICS.to_owned()),
+            )]
+        }
+        TopicLabels::Omitted => Vec::new(),
+    }
 }
 
-/// Records that a message on `topic` was delivered to the subscriber identified
-/// by `connection_id`.
-pub fn message_delivered(topic: &str, connection_id: Uuid) {
-    metrics::counter!(
-        "messages_delivered_total",
-        "topic" => topic.to_owned(),
-        "subscriber_id" => connection_id.to_string(),
-    )
-    .increment(1);
+/// Records that a message was published to `topic`.
+pub fn message_published(policy: &MetricLabels, topic: &str) {
+    metrics::counter!("messages_published_total", topic_labels(policy, topic)).increment(1);
+}
+
+/// The `messages_delivered_total` series for deliveries on `topic` to the
+/// subscriber identified by `connection_id`.
+///
+/// Resolved once per subscription and incremented per delivery, so the
+/// fan-out path does not build label strings or look the series up for every
+/// message it delivers.
+pub fn delivered_counter(
+    policy: &MetricLabels,
+    topic: &str,
+    connection_id: Uuid,
+) -> metrics::Counter {
+    let mut labels = topic_labels(policy, topic);
+    if policy.connection_ids {
+        labels.push(Label::new("subscriber_id", connection_id.to_string()));
+    }
+    metrics::counter!("messages_delivered_total", labels)
 }
 
 /// Records that a message on `topic` expired (TTL elapsed before delivery).
@@ -67,9 +113,69 @@ pub fn message_expired(topic: &str) {
 }
 
 /// Records the wall-clock duration of one publish, in seconds, against `topic`.
-pub fn observe_publish_duration(topic: &str, started: Instant) {
-    metrics::histogram!("publish_duration_seconds", "topic" => topic.to_owned())
+pub fn observe_publish_duration(policy: &MetricLabels, topic: &str, started: Instant) {
+    metrics::histogram!("publish_duration_seconds", topic_labels(policy, topic))
         .record(started.elapsed().as_secs_f64());
+}
+
+/// Records a failed connection authentication. `reason` is one of `timeout`,
+/// `protocol` (the first frame was not a well-formed `AUTH`) or `rejected`
+/// (the authenticator refused the token).
+pub fn auth_failed(reason: &'static str) {
+    metrics::counter!("auth_failures_total", "reason" => reason).increment(1);
+}
+
+/// Records `count` messages on `topic` dropped for subscribers whose queue
+/// was full: for a durable topic the new message was not queued (recoverable
+/// with `REPLAY`); for an ephemeral topic the oldest queued message was
+/// evicted to make room.
+pub fn messages_dropped(
+    policy: &MetricLabels,
+    topic: &str,
+    class: crate::delivery::DeliveryClass,
+    count: u64,
+) {
+    let mut labels = topic_labels(policy, topic);
+    labels.push(Label::new("class", class.as_str()));
+    metrics::counter!("messages_dropped_total", labels).increment(count);
+}
+
+/// Records a publish refused by a publish limit of `scope`.
+pub fn publish_rate_limited(scope: &'static str) {
+    metrics::counter!("publish_rate_limited_total", "scope" => scope).increment(1);
+}
+
+/// Records a connection closed for sending a frame over the size limit.
+pub fn oversized_frame() {
+    metrics::counter!("oversized_frames_total").increment(1);
+}
+
+/// Records a `RESYNC` sent to a subscriber of an ephemeral topic that fell
+/// behind (RT-7).
+pub fn resync_sent() {
+    metrics::counter!("resyncs_sent_total").increment(1);
+}
+
+/// Records an ordered subscription whose queue overflowed starting a catch-up
+/// from the WAL (no message is lost; the reader re-reads them from the log).
+pub fn subscription_caught_up() {
+    metrics::counter!("subscription_catch_ups_total").increment(1);
+}
+
+/// Records a topic lifecycle `action`: `created` (explicitly),
+/// `closed`, `deleted` or `released`.
+pub fn topic_lifecycle(action: &'static str) {
+    metrics::counter!("topic_lifecycle_total", "action" => action).increment(1);
+}
+
+/// Records the embedding application closing one connection.
+pub fn connection_closed_by_embedder() {
+    metrics::counter!("connections_closed_by_embedder_total").increment(1);
+}
+
+/// Records a hook denying `operation` (`subscribe`, `publish` or `replay`).
+pub fn authorization_denied(operation: &'static str) {
+    metrics::counter!("authorization_denials_total", "operation" => operation).increment(1);
 }
 
 /// Increments the active-connections gauge as a connection begins serving.
@@ -83,13 +189,13 @@ pub fn connection_closed() {
 }
 
 /// Increments `topic`'s active-subscriptions gauge.
-pub fn subscription_opened(topic: &str) {
-    metrics::gauge!("active_subscriptions", "topic" => topic.to_owned()).increment(1.0);
+pub fn subscription_opened(policy: &MetricLabels, topic: &str) {
+    metrics::gauge!("active_subscriptions", topic_labels(policy, topic)).increment(1.0);
 }
 
 /// Decrements `topic`'s active-subscriptions gauge.
-pub fn subscription_closed(topic: &str) {
-    metrics::gauge!("active_subscriptions", "topic" => topic.to_owned()).decrement(1.0);
+pub fn subscription_closed(policy: &MetricLabels, topic: &str) {
+    metrics::gauge!("active_subscriptions", topic_labels(policy, topic)).decrement(1.0);
 }
 
 /// Installs the Prometheus recorder, returning a handle that renders the
@@ -129,6 +235,30 @@ fn describe_metrics() {
         "Total messages that expired before delivery, by topic"
     );
     describe_gauge!("active_connections", "Currently active client connections");
+    describe_counter!(
+        "publish_rate_limited_total",
+        "Publishes refused by a publish limit, by the limit's scope"
+    );
+    describe_counter!(
+        "oversized_frames_total",
+        "Connections closed for sending a frame over the size limit"
+    );
+    describe_counter!(
+        "resyncs_sent_total",
+        "RESYNC frames sent to subscribers of ephemeral topics that fell behind"
+    );
+    describe_counter!(
+        "auth_failures_total",
+        "Connections that failed authentication, by reason"
+    );
+    describe_counter!(
+        "authorization_denials_total",
+        "Operations refused by the authorization hooks, by operation"
+    );
+    describe_counter!(
+        "messages_dropped_total",
+        "Messages dropped for subscribers whose queue was full, by topic and delivery class"
+    );
     describe_gauge!(
         "active_subscriptions",
         "Currently active subscriptions, by topic"
@@ -196,8 +326,53 @@ async fn render(State(handle): State<PrometheusHandle>) -> (StatusCode, String) 
     (StatusCode::OK, handle.render())
 }
 
-/// Logs at warn that metrics are disabled. Kept here so the call site in the
-/// server reads clearly.
+/// Notes that the broker serves no metrics endpoint of its own. Not a
+/// warning: an embedder may install a recorder and render the metrics
+/// itself.
 pub fn log_disabled() {
-    warn!("metrics endpoint disabled (no metrics_addr configured)");
+    info!("broker metrics endpoint not served (no metrics_addr configured)");
+}
+
+#[cfg(test)]
+mod tests {
+    use quicmq_core::TopicPattern;
+
+    use super::*;
+
+    fn values(labels: &[Label]) -> Vec<(String, String)> {
+        labels
+            .iter()
+            .map(|l| (l.key().to_owned(), l.value().to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn topic_labels_follow_the_policy() {
+        let full = MetricLabels::default();
+        assert_eq!(
+            values(&topic_labels(&full, "user.42.inbox")),
+            vec![("topic".to_owned(), "user.42.inbox".to_owned())]
+        );
+
+        let grouped = MetricLabels::bounded(vec![
+            TopicPattern::new("user.*.inbox").expect("pattern"),
+            TopicPattern::new("room.*.*").expect("pattern"),
+        ]);
+        assert!(!grouped.connection_ids);
+        assert_eq!(
+            values(&topic_labels(&grouped, "user.42.inbox")),
+            vec![("topic".to_owned(), "user.*.inbox".to_owned())]
+        );
+        assert_eq!(
+            values(&topic_labels(&grouped, "room.r1.chat")),
+            vec![("topic".to_owned(), "room.*.*".to_owned())]
+        );
+        assert_eq!(
+            values(&topic_labels(&grouped, "events.x")),
+            vec![("topic".to_owned(), "other".to_owned())]
+        );
+
+        let omitted = MetricLabels::new(TopicLabels::Omitted, false);
+        assert!(topic_labels(&omitted, "user.42.inbox").is_empty());
+    }
 }

@@ -11,13 +11,18 @@
 //!
 //! `--addr` selects the broker, defaulting to `127.0.0.1:4242`. For local
 //! development the CLI accepts the broker's self-signed certificate.
+//! `--transport ws|ws-plain` connects to the broker's WebSocket listener
+//! instead of QUIC (point `--addr` at it), and `--token` authenticates with a
+//! broker that requires it.
 
 use std::net::SocketAddr;
 
 use anyhow::Context;
 use bytes::Bytes;
 use clap::{Parser, Subcommand, ValueEnum};
-use quicmq_client::{ClientConfig, MessageContentType, MessagePriority, QuicMQClient};
+use quicmq_client::{
+    ClientConfig, MessageContentType, MessagePriority, QuicMQClient, Transport, WebSocketOptions,
+};
 use quicmq_core::{MessageId, TopicName};
 
 /// Command-line publisher and subscriber for quicmq.
@@ -28,8 +33,33 @@ struct Cli {
     #[arg(long, default_value = "127.0.0.1:4242", global = true)]
     addr: SocketAddr,
 
+    /// How to reach the broker: `quic` (default), `ws` (WebSocket over TLS)
+    /// or `ws-plain` (WebSocket without TLS).
+    #[arg(long, value_enum, default_value_t = TransportArg::Quic, global = true)]
+    transport: TransportArg,
+
+    /// An authentication token to present on connect, for brokers that
+    /// require one.
+    #[arg(long, global = true)]
+    token: Option<String>,
+
     #[command(subcommand)]
     command: Command,
+}
+
+/// CLI spelling of the client transport.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum TransportArg {
+    Quic,
+    Ws,
+    WsPlain,
+}
+
+/// Everything needed to open a connection to the broker.
+struct Target {
+    addr: SocketAddr,
+    transport: TransportArg,
+    token: Option<String>,
 }
 
 /// The available subcommands.
@@ -155,6 +185,11 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let target = Target {
+        addr: cli.addr,
+        transport: cli.transport,
+        token: cli.token,
+    };
 
     match cli.command {
         Command::Pub {
@@ -164,7 +199,7 @@ async fn main() -> anyhow::Result<()> {
             priority,
         } => {
             publish(
-                cli.addr,
+                &target,
                 topic,
                 message,
                 content_type.into(),
@@ -178,7 +213,7 @@ async fn main() -> anyhow::Result<()> {
             filter_content_type,
         } => {
             subscribe(
-                cli.addr,
+                &target,
                 topic,
                 replay,
                 filter_content_type.map(MessageContentType::from),
@@ -189,23 +224,36 @@ async fn main() -> anyhow::Result<()> {
 }
 
 /// Connects to the broker, accepting its development self-signed certificate.
-async fn connect(addr: SocketAddr) -> anyhow::Result<QuicMQClient> {
-    let config = ClientConfig::new(addr).danger_accept_any_certificate();
+async fn connect(target: &Target) -> anyhow::Result<QuicMQClient> {
+    let transport = match target.transport {
+        TransportArg::Quic => Transport::Quic,
+        TransportArg::Ws => Transport::websocket(),
+        TransportArg::WsPlain => Transport::WebSocket(WebSocketOptions {
+            tls: false,
+            ..WebSocketOptions::default()
+        }),
+    };
+    let mut config = ClientConfig::new(target.addr)
+        .danger_accept_any_certificate()
+        .with_transport(transport);
+    if let Some(token) = &target.token {
+        config = config.with_auth_token(token.clone().into_bytes());
+    }
     QuicMQClient::connect(config)
         .await
-        .with_context(|| format!("failed to connect to broker at {addr}"))
+        .with_context(|| format!("failed to connect to broker at {}", target.addr))
 }
 
 /// Publishes a single message and waits for the broker to acknowledge it.
 async fn publish(
-    addr: SocketAddr,
+    target: &Target,
     topic: String,
     message: String,
     content_type: MessageContentType,
     priority: MessagePriority,
 ) -> anyhow::Result<()> {
     let topic = TopicName::new(&topic).with_context(|| format!("invalid topic {topic:?}"))?;
-    let client = connect(addr).await?;
+    let client = connect(target).await?;
 
     client
         .publish_typed(
@@ -231,13 +279,13 @@ async fn publish(
 /// the broker streams WAL history from `offset` ahead of live delivery; replayed
 /// and live messages arrive on the same subscription.
 async fn subscribe(
-    addr: SocketAddr,
+    target: &Target,
     topic: String,
     replay: Option<u64>,
     filter_content_type: Option<MessageContentType>,
 ) -> anyhow::Result<()> {
     let topic = TopicName::new(&topic).with_context(|| format!("invalid topic {topic:?}"))?;
-    let client = connect(addr).await?;
+    let client = connect(target).await?;
     let mut subscriber = client
         .subscribe(topic.clone())
         .await

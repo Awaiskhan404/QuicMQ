@@ -59,6 +59,13 @@ impl MessageIdGenerator {
     pub fn next_id(&self) -> MessageId {
         MessageId(self.next.fetch_add(1, Ordering::Relaxed))
     }
+
+    /// Returns the id the next call to [`next_id`](Self::next_id) would
+    /// return, without consuming it. Every id issued after this call (in the
+    /// sense of happens-before) is at least this value.
+    pub fn peek_next(&self) -> MessageId {
+        MessageId(self.next.load(Ordering::Relaxed))
+    }
 }
 
 /// A message published to a topic and delivered to subscribers.

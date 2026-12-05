@@ -177,6 +177,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn into_stream_owns_its_state_and_can_move_to_another_task() {
+        let dir = TempDir::new().expect("tempdir");
+        let writer = WalWriter::open(WalConfig::new(dir.path()))
+            .await
+            .expect("writer opens");
+        for i in 0..6u64 {
+            writer.append(&message(i, "t", b"x")).await.expect("append");
+        }
+        writer.flush().await.expect("flush");
+
+        let reader = WalReader::open(dir.path()).await.expect("reader opens");
+        let stream = reader.into_stream(MessageId(3));
+        let ids = tokio::spawn(async move {
+            futures::pin_mut!(stream);
+            let mut ids = Vec::new();
+            while let Some(item) = stream.next().await {
+                ids.push(item.expect("entry reads cleanly").id.as_u64());
+            }
+            ids
+        })
+        .await
+        .expect("task completes");
+        assert_eq!(ids, vec![3, 4, 5]);
+    }
+
+    #[tokio::test]
     async fn wal_reader_returns_empty_stream_for_offset_beyond_last_entry() {
         let dir = TempDir::new().expect("tempdir");
         let writer = WalWriter::open(WalConfig::new(dir.path()))

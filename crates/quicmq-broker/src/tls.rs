@@ -1,8 +1,9 @@
-//! TLS setup for the QUIC endpoint.
+//! TLS setup for the QUIC endpoint and the optional `wss://` listener.
 //!
 //! In development the broker generates a self-signed certificate for
 //! `localhost` at startup. Production deployments load a real certificate and
-//! key from disk via [`CertificateConfig::Files`].
+//! key from disk via [`CertificateConfig::Files`]. The certificate is loaded
+//! (or generated) once, so both listeners present the same identity.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,9 +31,17 @@ const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// connection. Must be comfortably below [`MAX_IDLE_TIMEOUT`].
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
 
-/// Builds a quinn [`ServerConfig`](quinn::ServerConfig) from the broker's
-/// [`CertificateConfig`].
-pub fn server_config(cert_config: &CertificateConfig) -> Result<quinn::ServerConfig, BrokerError> {
+/// The ALPN protocol identifier offered on the `wss://` listener.
+const WEBSOCKET_ALPN: &[u8] = b"http/1.1";
+
+/// The broker's certificate chain and private key.
+pub struct Identity {
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+}
+
+/// Loads or generates the broker identity described by `cert_config`.
+pub fn load_identity(cert_config: &CertificateConfig) -> Result<Identity, BrokerError> {
     let (chain, key) = match cert_config {
         CertificateConfig::SelfSigned => self_signed()?,
         CertificateConfig::Files {
@@ -40,10 +49,24 @@ pub fn server_config(cert_config: &CertificateConfig) -> Result<quinn::ServerCon
             key_path,
         } => load_from_files(cert_path, key_path)?,
     };
+    Ok(Identity { chain, key })
+}
 
+/// Builds the rustls server config for the `wss://` listener from `identity`.
+pub fn websocket_acceptor(identity: &Identity) -> Result<tokio_rustls::TlsAcceptor, BrokerError> {
     let mut crypto = rustls::ServerConfig::builder()
         .with_no_client_auth()
-        .with_single_cert(chain, key)
+        .with_single_cert(identity.chain.clone(), identity.key.clone_key())
+        .map_err(|e| BrokerError::Tls(format!("invalid certificate or key: {e}")))?;
+    crypto.alpn_protocols = vec![WEBSOCKET_ALPN.to_vec()];
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(crypto)))
+}
+
+/// Builds a quinn [`ServerConfig`](quinn::ServerConfig) from `identity`.
+pub fn server_config(identity: &Identity) -> Result<quinn::ServerConfig, BrokerError> {
+    let mut crypto = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(identity.chain.clone(), identity.key.clone_key())
         .map_err(|e| BrokerError::Tls(format!("invalid certificate or key: {e}")))?;
     crypto.alpn_protocols = vec![ALPN.to_vec()];
 
