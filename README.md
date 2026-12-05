@@ -124,17 +124,52 @@ All integers are big-endian. Strings are UTF-8. Each frame is a 4-byte `length`
 | 0x01 | SUBSCRIBE | C → B     | `[u16 topic_len][topic: utf8]`                                                       |
 | 0x02 | PUBLISH   | C → B     | `[u16 topic_len][topic: utf8][u8 content_type][u8 priority][payload: bytes]`         |
 | 0x03 | DELIVER   | B → C     | `[u64 msg_id][u16 topic_len][topic: utf8][u8 content_type][u8 priority][payload: bytes]` |
-| 0x04 | ERROR     | B → C     | `[u16 code][u16 msg_len][msg: utf8]`                                                 |
+| 0x04 | ERROR     | B → C     | `[u16 code][u16 msg_len][msg: utf8][u32 request_id]?` — the id is present when the error answers a request-scoped frame |
 | 0x05 | PING      | both      | (empty)                                                                              |
 | 0x06 | PONG      | both      | (empty)                                                                              |
 | 0x07 | ACK       | C → B     | `[u64 msg_id]`                                                                       |
 | 0x08 | REPLAY    | C → B     | `[u64 from_msg_id][u16 topic_len][topic: utf8]`                                      |
 | 0x09 | AUTH      | C → B     | `[token: bytes]` — the whole payload is the opaque token                             |
 | 0x0A | AUTH_OK   | B → C     | `[u16 id_len][principal_id: utf8]` — trailing bytes reserved, ignored by decoders    |
+| 0x0B | SUBSCRIBE_REQ | C → B | `[u32 request_id][u8 flags][u64 after_id][u16 topic_len][topic: utf8]` — flag 0x01 RESUME |
+| 0x0C | SUBSCRIBE_OK | B → C  | `[u32 request_id][u8 flags][u16 topic_len][topic: utf8]` — flag 0x01 EPHEMERAL; first frame of the subscription's delivery stream |
+| 0x0D | UNSUBSCRIBE | C → B   | `[u32 request_id][u16 topic_len][topic: utf8]`                                        |
+| 0x0E | UNSUBSCRIBE_OK | B → C | `[u32 request_id][u16 topic_len][topic: utf8]`                                     |
+| 0x0F | PUBLISH_REQ | C → B   | `[u32 request_id][u16 topic_len][topic: utf8][u8 content_type][u8 priority][payload: bytes]` |
+| 0x10 | PUBLISH_OK | B → C    | `[u32 request_id][u64 msg_id]`                                                         |
+| 0x11 | SUBSCRIPTION_END | B → C | `[u16 code][u16 topic_len][topic: utf8][u16 reason_len][reason: utf8]` — last frame of an ended subscription |
+| 0x12 | GOAWAY    | B → C     | `[u16 code][u16 reason_len][reason: utf8]` — sent before the broker closes the connection |
 
 Over WebSocket, each binary message carries one or more complete frames in
 exactly this encoding (the broker sends one frame per message). Text messages
 are rejected with `MALFORMED_FRAME`.
+
+### Request-scoped frames
+
+`SUBSCRIBE`, `PUBLISH` and `ERROR` carry no correlation. The request-scoped
+frames do: each request carries a client-chosen, non-zero `request_id`, and the
+broker answers it with exactly one reply echoing the id — the matching `*_OK`,
+or an `ERROR` whose trailing `request_id` names the request. A client can
+therefore pipeline publishes and learn which one was refused, and knows a
+subscription is live when its `SUBSCRIBE_OK` arrives.
+
+- `SUBSCRIBE_REQ` subscribes in message-id order. On a durable topic the
+  subscription never misses a message (a full queue is caught up from the
+  WAL). With the `RESUME` flag the broker first delivers the retained messages
+  with ids greater than `after_id`, then live ones, with no gap and no
+  duplicate between them. `SUBSCRIBE_OK` is the first frame of the
+  subscription's delivery stream (over QUIC, its own unidirectional stream);
+  its `EPHEMERAL` flag says the topic keeps no history. A second request for
+  the same topic replaces the subscription.
+- `UNSUBSCRIBE` ends a subscription; `UNSUBSCRIBE_OK` confirms it.
+- `SUBSCRIPTION_END` is the last frame of a request-scoped subscription the
+  broker ended (topic closed or deleted, subscription removed by the
+  embedder), after every message queued before the end.
+- `GOAWAY` tells a client that uses request-scoped frames why the broker is
+  about to close its connection (shutdown, or the embedder closing it).
+
+A connection that never sends a request-scoped frame sees exactly the older
+protocol: no new frame types and only error codes up to 1009.
 
 ### Error codes
 
@@ -148,7 +183,13 @@ are rejected with `MALFORMED_FRAME`.
 | 1006 | RATE_LIMITED        | Connection exceeded its publish rate  |
 | 1007 | AUTHENTICATION_FAILED | First frame was not `AUTH`, the token was rejected, or it did not arrive within the auth timeout. The broker then closes the connection (QUIC application close code 1007). |
 | 1008 | NOT_AUTHORIZED      | A hook refused the `SUBSCRIBE`, `PUBLISH` or `REPLAY`. The connection stays open. |
-| 1009 | REPLAY_UNAVAILABLE  | `REPLAY` on an ephemeral topic, which keeps no history. The connection stays open. |
+| 1009 | REPLAY_UNAVAILABLE  | `REPLAY` on an ephemeral topic, which keeps no history, or a resumed subscription whose history could not be read. The connection stays open. |
+| 1010 | TOPIC_CLOSED        | The topic is closed and accepts no publishes; also the `SUBSCRIPTION_END` code when it closes. Older clients get `NOT_AUTHORIZED` instead. |
+| 1011 | TOPIC_DELETED       | `SUBSCRIPTION_END` code: the topic was deleted. |
+| 1012 | SUBSCRIPTION_REVOKED | `SUBSCRIPTION_END` code: the embedding application removed the subscription. |
+| 1013 | SHUTTING_DOWN       | `GOAWAY` code (and QUIC application close code): the broker is shutting down. |
+| 1014 | CONNECTION_CLOSED   | `GOAWAY` code: the embedding application closed the connection. |
+| 4000–4999 | (application) | `GOAWAY` codes an embedder chooses with `CloseReason::with_code`. |
 
 ### Topic name validation
 
@@ -223,6 +264,35 @@ while let Some(message) = local.recv().await { /* ... */ }
 `BrokerHandle` calls are trusted: they bypass authentication, hooks and rate
 limits, but honour delivery classes, the payload limit and priority order, and
 fan out to network and in-process subscribers alike.
+
+`subscribe_with(topic, SubscribeOptions::new().resume_after(id))` subscribes
+in id order without ever missing a durable message, resuming after `id`.
+
+### Topic lifecycle
+
+```rust
+handle.create_topic(&topic).await?;               // now, instead of on first use
+handle.close_topic(&topic, "match over").await?;  // refuse publishes, end subscriptions
+handle.delete_topic(&topic).await?;               // end subscriptions, remove WAL segments
+handle.release_topic(&topic).await;               // unload an idle topic, keep its files
+```
+
+A closed durable topic keeps its history (a resumed subscription still
+receives it, then ends) and stays closed across restarts. Deleted history's
+message ids are never issued again.
+
+### Connection control
+
+```rust
+handle.close_principal("user-42", CloseReason::with_code(4001, "signed out")?);
+handle.close_connection(info.id, CloseReason::new("idle"));
+handle.drop_principal_subscription("user-42", &topic, "left the room");
+```
+
+Closing sends `GOAWAY` to clients that understand it and closes the transport
+with the same code and reason; `on_disconnect` runs as usual. Dropping a
+subscription ends it with `SUBSCRIPTION_END SUBSCRIPTION_REVOKED` and keeps the
+connection open.
 
 ## Performance
 
@@ -329,6 +399,33 @@ let ws = ClientConfig::new("203.0.113.7:443".parse()?)
 // Try QUIC first, fall back to WebSocket (stops early on a rejected token).
 let client = QuicMQClient::connect_with_fallback([quic, ws]).await?;
 println!("connected as {:?}", client.principal_id());
+```
+
+Request-scoped operations wait for the broker's answer, and resume points carry
+subscriptions across reconnects without a gap:
+
+```rust
+use quicmq_client::{ClientError, ResumePoints, SubscribeOptions, SubscriptionEndReason};
+
+let points = ResumePoints::new(); // keep across connections
+let mut sub = client
+    .subscribe_with(topic.clone(), SubscribeOptions::new().track(&points))
+    .await?; // live when this returns, or Err(Rejected { code, .. })
+
+let id = client
+    .publish_acked(topic.clone(), payload, MessageContentType::Raw, MessagePriority::Normal)
+    .await?; // the broker-assigned id, or why it refused
+
+match sub.next().await {
+    Ok(message) => { /* ... */ }
+    Err(ClientError::SubscriptionEnded(SubscriptionEndReason::Lagged)) => {
+        // resubscribe; `track` resumes after the last id this subscriber returned
+    }
+    Err(other) => { /* topic closed, revoked, connection closed ... */ }
+}
+
+// After a reconnect, the same `points` resume every topic where it stopped.
+let reason = client.closed().await; // CloseReason::Broker { code, reason } from GOAWAY, Local, Lost
 ```
 
 ## Roadmap

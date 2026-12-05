@@ -8,6 +8,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Request-scoped frames** (`quicmq-core`, `quicmq-broker`, `quicmq-client`).
+  `SUBSCRIBE_REQ`/`SUBSCRIBE_OK` (0x0B/0x0C), `UNSUBSCRIBE`/`UNSUBSCRIBE_OK`
+  (0x0D/0x0E), `PUBLISH_REQ`/`PUBLISH_OK` (0x0F/0x10), and a trailing
+  request id on `ERROR`, so clients learn when a subscription is live and can
+  pipeline publishes while still learning which one was refused.
+  `SUBSCRIBE_OK` is the first frame of the subscription's delivery stream.
+  Client: `subscribe_with`, `unsubscribe`, `publish_acked`, `start_publish`
+  (`PublishAck` future), `ClientConfig::with_request_timeout`.
+- **Resume (gap-free subscriptions)**. `SUBSCRIBE_REQ` with the `RESUME` flag
+  (and `BrokerHandle::subscribe_with` with `SubscribeOptions::resume_after`)
+  delivers a durable topic's retained messages after a message id, then live
+  ones, with no gap and no duplicate. Such subscriptions are in id order and
+  never miss a durable message: an overflowing queue is caught up from the
+  WAL. Client: `SubscribeOptions::resume_after`, `ResumePoints` with
+  `SubscribeOptions::track` to resume automatically on a new connection,
+  `Subscriber::last_msg_id`, `SubscriptionEndReason::Lagged` instead of
+  silent loss when the application falls behind.
+- **Topic lifecycle** (`BrokerHandle`). `create_topic`, `close_topic`
+  (refuse publishes, end subscriptions; durable history kept and the closed
+  state persisted across restarts), `delete_topic` (removes the WAL
+  directory; ids of deleted history are never reissued, via
+  `<wal_dir>/.id-floor`), `release_topic` (unload an idle topic), `topic_info`.
+  `LocalSubscription::end_reason`. New `SUBSCRIPTION_END` frame (0x11) and
+  codes 1010 `TOPIC_CLOSED`, 1011 `TOPIC_DELETED`.
+- **Connection control** (`BrokerHandle`). `close_connection`,
+  `close_principal` (with `CloseReason`, optionally an application code in
+  4000-4999), `drop_subscription`, `drop_principal_subscription` (code 1012
+  `SUBSCRIPTION_REVOKED`), `connections_of`, `connection_count`. New `GOAWAY`
+  frame (0x12) sent before the broker closes a connection that uses
+  request-scoped frames, on embedder close and on shutdown (1013
+  `SHUTTING_DOWN`; 1014 `CONNECTION_CLOSED`). Client: `closed()` /
+  `close_reason()` return a `CloseReason`.
+- `quicmq-wal`: `WalReader::into_stream`, an owned replay stream.
+- Metrics: `subscription_catch_ups_total`, `topic_lifecycle_total{action}`,
+  `connections_closed_by_embedder_total`.
 - **Token authentication on connect** (`quicmq-broker`). New `Authenticator`
   trait (async, object-safe) turning an opaque token into a `Principal`
   (stable id, `PrincipalKind` — `Anonymous`/`User`/`Service`/`Other` — and
@@ -65,6 +100,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `async_trait` is re-exported from `quicmq-broker` for implementing its traits.
 
 ### Changed
+- A topic's publishes are serialised by one lock covering id assignment, the
+  WAL append and the fan-out, so ids increase in WAL and delivery order within
+  a topic (two concurrent publishes could previously be logged out of order).
+- On shutdown the broker lets connection handlers send their final frame and
+  close their own connections (QUIC application code 1013) before closing the
+  endpoint; control writers no longer stop on cancellation before flushing.
+- The QUIC client binds its socket in the broker's address family, so IPv6
+  brokers are reachable.
 - `Broker::run` now waits (up to 10 s) for connection handlers to finish their
   teardown after shutdown is requested, so `on_disconnect` hooks have run when
   it returns.
@@ -77,6 +120,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PUBLISH`/`DELIVER` (protocol v2), which it previously omitted.
 
 ### Breaking changes
+- `Frame::Error` gained a `request_id` field. `BrokerError::TopicClosed` and
+  `ClientError::SubscriptionEnded` are new variants.
 - `Frame`, `ErrorCode`, `BrokerError` and `ClientError` gained variants;
   exhaustive `match`es on them must add arms. `BrokerConfig` gained fields
   (construct it with `BrokerConfig::new`).
