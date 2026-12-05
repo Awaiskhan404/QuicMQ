@@ -104,37 +104,62 @@ impl WalReader {
         &mut self,
         from: MessageId,
     ) -> Result<impl Stream<Item = Result<Message, WalError>>, WalError> {
-        // The stream walks the segment list, reading one segment's entries at a
-        // time and emitting those with id >= from. State threaded through
-        // `try_unfold` is the work queue: remaining segments and a buffer of
-        // entries already decoded from the current segment.
-        let state = StreamState {
-            dir: self.dir.clone(),
-            segments: self.segments.clone().into_iter(),
-            pending: Vec::new().into_iter(),
+        Ok(stream_segments(
+            self.dir.clone(),
+            self.segments.clone(),
             from,
-        };
-
-        Ok(stream::try_unfold(state, |mut state| async move {
-            loop {
-                // Drain any entries already decoded from the current segment.
-                if let Some(message) = state.pending.next() {
-                    return Ok(Some((message, state)));
-                }
-                // Otherwise load the next segment, decode and filter it.
-                match state.segments.next() {
-                    Some(id) => {
-                        let path = segment_path(&state.dir, id);
-                        let messages = read_segment_from(&path, state.from).await?;
-                        state.pending = messages.into_iter();
-                        // Loop back to emit from the freshly loaded segment.
-                    }
-                    // No more segments: the stream is exhausted.
-                    None => return Ok(None),
-                }
-            }
-        }))
+        ))
     }
+
+    /// Consumes the reader and streams every entry whose id is `>= from`, in
+    /// order — the same entries as [`read_from`](Self::read_from), as a stream
+    /// that owns its state, so it can be stored or moved to another task.
+    ///
+    /// The segment set is the one snapshotted when the reader was opened.
+    pub fn into_stream(
+        self,
+        from: MessageId,
+    ) -> impl Stream<Item = Result<Message, WalError>> + Send + 'static {
+        stream_segments(self.dir, self.segments, from)
+    }
+}
+
+/// Streams the entries with id `>= from` of `segments` (ascending) in `dir`.
+fn stream_segments(
+    dir: PathBuf,
+    segments: Vec<SegmentId>,
+    from: MessageId,
+) -> impl Stream<Item = Result<Message, WalError>> + Send + 'static {
+    // The stream walks the segment list, reading one segment's entries at a
+    // time and emitting those with id >= from. State threaded through
+    // `try_unfold` is the work queue: remaining segments and a buffer of
+    // entries already decoded from the current segment.
+    let state = StreamState {
+        dir,
+        segments: segments.into_iter(),
+        pending: Vec::new().into_iter(),
+        from,
+    };
+
+    stream::try_unfold(state, |mut state| async move {
+        loop {
+            // Drain any entries already decoded from the current segment.
+            if let Some(message) = state.pending.next() {
+                return Ok(Some((message, state)));
+            }
+            // Otherwise load the next segment, decode and filter it.
+            match state.segments.next() {
+                Some(id) => {
+                    let path = segment_path(&state.dir, id);
+                    let messages = read_segment_from(&path, state.from).await?;
+                    state.pending = messages.into_iter();
+                    // Loop back to emit from the freshly loaded segment.
+                }
+                // No more segments: the stream is exhausted.
+                None => return Ok(None),
+            }
+        }
+    })
 }
 
 /// Internal state threaded through the reader's `try_unfold` stream.
