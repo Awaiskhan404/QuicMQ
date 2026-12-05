@@ -17,8 +17,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::content_type::ContentType;
 use crate::error::{ErrorCode, ProtocolError};
 use crate::frame::{
-    Frame, TYPE_ACK, TYPE_AUTH, TYPE_AUTH_OK, TYPE_DELIVER, TYPE_ERROR, TYPE_PING, TYPE_PONG,
-    TYPE_PUBLISH, TYPE_REPLAY, TYPE_SUBSCRIBE,
+    Frame, SUBSCRIBE_FLAG_RESUME, SUBSCRIBE_OK_FLAG_EPHEMERAL, TYPE_ACK, TYPE_AUTH, TYPE_AUTH_OK,
+    TYPE_DELIVER, TYPE_ERROR, TYPE_GOAWAY, TYPE_PING, TYPE_PONG, TYPE_PUBLISH, TYPE_PUBLISH_OK,
+    TYPE_PUBLISH_REQ, TYPE_REPLAY, TYPE_SUBSCRIBE, TYPE_SUBSCRIBE_OK, TYPE_SUBSCRIBE_REQ,
+    TYPE_SUBSCRIPTION_END, TYPE_UNSUBSCRIBE, TYPE_UNSUBSCRIBE_OK,
 };
 use crate::message::MessageId;
 use crate::priority::Priority;
@@ -70,13 +72,83 @@ pub fn encode_frame(frame: &Frame) -> Bytes {
             payload.put_u8(priority.as_u8());
             payload.put_slice(body);
         }
-        Frame::Error { code, message } => {
+        Frame::Error {
+            code,
+            message,
+            request_id,
+        } => {
             payload.put_u16(code.as_u16());
-            let bytes = message.as_bytes();
             // Message length is a u16; messages are short and broker-generated.
-            let len = bytes.len().min(u16::MAX as usize);
-            payload.put_u16(len as u16);
-            payload.put_slice(&bytes[..len]);
+            put_short_string(&mut payload, message);
+            // Trailing and optional, so decoders predating it ignore it.
+            if let Some(request_id) = request_id {
+                payload.put_u32(*request_id);
+            }
+        }
+        Frame::SubscribeReq {
+            request_id,
+            topic,
+            resume_after,
+        } => {
+            payload.put_u32(*request_id);
+            match resume_after {
+                Some(after) => {
+                    payload.put_u8(SUBSCRIBE_FLAG_RESUME);
+                    payload.put_u64(after.as_u64());
+                }
+                None => {
+                    payload.put_u8(0);
+                    payload.put_u64(0);
+                }
+            }
+            put_topic(&mut payload, topic);
+        }
+        Frame::SubscribeOk {
+            request_id,
+            topic,
+            ephemeral,
+        } => {
+            payload.put_u32(*request_id);
+            payload.put_u8(if *ephemeral {
+                SUBSCRIBE_OK_FLAG_EPHEMERAL
+            } else {
+                0
+            });
+            put_topic(&mut payload, topic);
+        }
+        Frame::Unsubscribe { request_id, topic } | Frame::UnsubscribeOk { request_id, topic } => {
+            payload.put_u32(*request_id);
+            put_topic(&mut payload, topic);
+        }
+        Frame::PublishReq {
+            request_id,
+            topic,
+            content_type,
+            priority,
+            payload: body,
+        } => {
+            payload.put_u32(*request_id);
+            put_topic(&mut payload, topic);
+            payload.put_u8(content_type.as_u8());
+            payload.put_u8(priority.as_u8());
+            payload.put_slice(body);
+        }
+        Frame::PublishOk { request_id, msg_id } => {
+            payload.put_u32(*request_id);
+            payload.put_u64(msg_id.as_u64());
+        }
+        Frame::SubscriptionEnd {
+            topic,
+            code,
+            reason,
+        } => {
+            payload.put_u16(*code);
+            put_topic(&mut payload, topic);
+            put_short_string(&mut payload, reason);
+        }
+        Frame::GoAway { code, reason } => {
+            payload.put_u16(*code);
+            put_short_string(&mut payload, reason);
         }
         Frame::Ack { msg_id } => {
             payload.put_u64(msg_id.as_u64());
@@ -257,14 +329,101 @@ pub fn decode_frame(type_byte: u8, mut payload: Bytes) -> Result<Frame, Protocol
             let code_raw = payload.get_u16();
             let code = ErrorCode::from_u16(code_raw)
                 .ok_or(ProtocolError::Malformed("ERROR has unknown code"))?;
-            let msg_len = payload.get_u16() as usize;
-            if payload.remaining() < msg_len {
-                return Err(ProtocolError::Malformed("ERROR message truncated"));
+            let message = get_short_string(&mut payload)?;
+            // An optional trailing request id; anything after it is reserved.
+            let request_id = if payload.remaining() >= 4 {
+                Some(payload.get_u32())
+            } else {
+                None
+            };
+            Ok(Frame::Error {
+                code,
+                message,
+                request_id,
+            })
+        }
+        TYPE_SUBSCRIBE_REQ => {
+            if payload.remaining() < 13 {
+                return Err(ProtocolError::Malformed("SUBSCRIBE_REQ header truncated"));
             }
-            let msg_bytes = payload.split_to(msg_len);
-            let message = String::from_utf8(msg_bytes.to_vec())
-                .map_err(|_| ProtocolError::Malformed("ERROR message is not valid UTF-8"))?;
-            Ok(Frame::Error { code, message })
+            let request_id = payload.get_u32();
+            let flags = payload.get_u8();
+            let after = MessageId(payload.get_u64());
+            let topic = get_topic(&mut payload)?;
+            Ok(Frame::SubscribeReq {
+                request_id,
+                topic,
+                resume_after: (flags & SUBSCRIBE_FLAG_RESUME != 0).then_some(after),
+            })
+        }
+        TYPE_SUBSCRIBE_OK => {
+            if payload.remaining() < 5 {
+                return Err(ProtocolError::Malformed("SUBSCRIBE_OK header truncated"));
+            }
+            let request_id = payload.get_u32();
+            let flags = payload.get_u8();
+            let topic = get_topic(&mut payload)?;
+            Ok(Frame::SubscribeOk {
+                request_id,
+                topic,
+                ephemeral: flags & SUBSCRIBE_OK_FLAG_EPHEMERAL != 0,
+            })
+        }
+        TYPE_UNSUBSCRIBE | TYPE_UNSUBSCRIBE_OK => {
+            if payload.remaining() < 4 {
+                return Err(ProtocolError::Malformed("UNSUBSCRIBE request id truncated"));
+            }
+            let request_id = payload.get_u32();
+            let topic = get_topic(&mut payload)?;
+            Ok(if type_byte == TYPE_UNSUBSCRIBE {
+                Frame::Unsubscribe { request_id, topic }
+            } else {
+                Frame::UnsubscribeOk { request_id, topic }
+            })
+        }
+        TYPE_PUBLISH_REQ => {
+            if payload.remaining() < 4 {
+                return Err(ProtocolError::Malformed("PUBLISH_REQ request id truncated"));
+            }
+            let request_id = payload.get_u32();
+            let topic = get_topic(&mut payload)?;
+            let (content_type, priority) = get_content_type_and_priority(&mut payload)?;
+            Ok(Frame::PublishReq {
+                request_id,
+                topic,
+                content_type,
+                priority,
+                payload,
+            })
+        }
+        TYPE_PUBLISH_OK => {
+            if payload.remaining() < 12 {
+                return Err(ProtocolError::Malformed("PUBLISH_OK truncated"));
+            }
+            let request_id = payload.get_u32();
+            let msg_id = MessageId(payload.get_u64());
+            Ok(Frame::PublishOk { request_id, msg_id })
+        }
+        TYPE_SUBSCRIPTION_END => {
+            if payload.remaining() < 2 {
+                return Err(ProtocolError::Malformed("SUBSCRIPTION_END code truncated"));
+            }
+            let code = payload.get_u16();
+            let topic = get_topic(&mut payload)?;
+            let reason = get_short_string(&mut payload)?;
+            Ok(Frame::SubscriptionEnd {
+                topic,
+                code,
+                reason,
+            })
+        }
+        TYPE_GOAWAY => {
+            if payload.remaining() < 2 {
+                return Err(ProtocolError::Malformed("GOAWAY code truncated"));
+            }
+            let code = payload.get_u16();
+            let reason = get_short_string(&mut payload)?;
+            Ok(Frame::GoAway { code, reason })
         }
         TYPE_PING => {
             if payload.has_remaining() {
@@ -323,6 +482,29 @@ fn truncate_utf8(s: &str, max: usize) -> &str {
         end -= 1;
     }
     &s[..end]
+}
+
+/// Writes `s` as a `u16`-length-prefixed UTF-8 string, truncated on a
+/// character boundary to fit.
+fn put_short_string(buf: &mut BytesMut, s: &str) {
+    let s = truncate_utf8(s, u16::MAX as usize);
+    // `truncate_utf8` guarantees the length fits in a u16.
+    buf.put_u16(s.len() as u16);
+    buf.put_slice(s.as_bytes());
+}
+
+/// Reads a `u16`-length-prefixed UTF-8 string.
+fn get_short_string(payload: &mut Bytes) -> Result<String, ProtocolError> {
+    if payload.remaining() < 2 {
+        return Err(ProtocolError::Malformed("string length prefix truncated"));
+    }
+    let len = payload.get_u16() as usize;
+    if payload.remaining() < len {
+        return Err(ProtocolError::Malformed("string bytes truncated"));
+    }
+    let bytes = payload.split_to(len);
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| ProtocolError::Malformed("string is not valid UTF-8"))
 }
 
 /// Writes a `u16`-prefixed topic name into `buf`.
@@ -532,8 +714,248 @@ mod tests {
         let frame = Frame::Error {
             code: ErrorCode::PayloadTooLarge,
             message: "payload exceeds 1 MiB".to_string(),
+            request_id: None,
         };
         assert_eq!(roundtrip(frame.clone()).await, frame);
+    }
+
+    #[tokio::test]
+    async fn error_with_request_id_roundtrips() {
+        let frame = Frame::Error {
+            code: ErrorCode::TopicClosed,
+            message: "closed".to_string(),
+            request_id: Some(0xDEAD_BEEF),
+        };
+        assert_eq!(roundtrip(frame.clone()).await, frame);
+    }
+
+    #[test]
+    fn error_request_id_is_a_trailing_field_older_decoders_skip() {
+        // Without a request id the encoding is exactly the old one.
+        let plain = encode_frame(&Frame::Error {
+            code: ErrorCode::NotAuthorized,
+            message: "no".to_string(),
+            request_id: None,
+        });
+        assert_eq!(
+            &plain[..],
+            &[0, 0, 0, 6, TYPE_ERROR, 0x03, 0xF0, 0, 2, b'n', b'o']
+        );
+        // With one, the old bytes are a prefix and the id follows them.
+        let with_id = encode_frame(&Frame::Error {
+            code: ErrorCode::NotAuthorized,
+            message: "no".to_string(),
+            request_id: Some(7),
+        });
+        assert_eq!(&with_id[5..11], &plain[5..]);
+        assert_eq!(&with_id[11..], &[0, 0, 0, 7]);
+    }
+
+    #[tokio::test]
+    async fn request_scoped_frames_roundtrip() {
+        let frames = [
+            Frame::SubscribeReq {
+                request_id: 1,
+                topic: topic("orders.eu"),
+                resume_after: None,
+            },
+            Frame::SubscribeReq {
+                request_id: 2,
+                topic: topic("orders.eu"),
+                resume_after: Some(MessageId(0)),
+            },
+            Frame::SubscribeReq {
+                request_id: u32::MAX,
+                topic: topic("a"),
+                resume_after: Some(MessageId(u64::MAX)),
+            },
+            Frame::SubscribeOk {
+                request_id: 3,
+                topic: topic("orders.eu"),
+                ephemeral: false,
+            },
+            Frame::SubscribeOk {
+                request_id: 4,
+                topic: topic("chat"),
+                ephemeral: true,
+            },
+            Frame::Unsubscribe {
+                request_id: 5,
+                topic: topic("orders.eu"),
+            },
+            Frame::UnsubscribeOk {
+                request_id: 6,
+                topic: topic("orders.eu"),
+            },
+            Frame::PublishReq {
+                request_id: 7,
+                topic: topic("orders.eu"),
+                content_type: ContentType::Protobuf,
+                priority: Priority::High,
+                payload: Bytes::from_static(b"body"),
+            },
+            Frame::PublishReq {
+                request_id: 8,
+                topic: topic("orders.eu"),
+                content_type: ContentType::Raw,
+                priority: Priority::Normal,
+                payload: Bytes::new(),
+            },
+            Frame::PublishOk {
+                request_id: 9,
+                msg_id: MessageId(42),
+            },
+            Frame::SubscriptionEnd {
+                topic: topic("match.1.events"),
+                code: ErrorCode::TopicClosed.as_u16(),
+                reason: "match over".to_string(),
+            },
+            Frame::GoAway {
+                code: 4001,
+                reason: "signed out".to_string(),
+            },
+            Frame::GoAway {
+                code: ErrorCode::ShuttingDown.as_u16(),
+                reason: String::new(),
+            },
+        ];
+        for frame in frames {
+            assert_eq!(roundtrip(frame.clone()).await, frame, "{}", frame.name());
+        }
+    }
+
+    #[test]
+    fn subscribe_req_wire_layout() {
+        let encoded = encode_frame(&Frame::SubscribeReq {
+            request_id: 1,
+            topic: topic("ab"),
+            resume_after: Some(MessageId(5)),
+        });
+        assert_eq!(
+            &encoded[..],
+            &[
+                0,
+                0,
+                0,
+                17,
+                TYPE_SUBSCRIBE_REQ, // header
+                0,
+                0,
+                0,
+                1, // request id
+                SUBSCRIBE_FLAG_RESUME,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                5, // after id
+                0,
+                2,
+                b'a',
+                b'b',
+            ]
+        );
+        // Without a resume point the flag is clear and the id is ignored.
+        let mut body = BytesMut::new();
+        body.put_u32(1);
+        body.put_u8(0);
+        body.put_u64(99);
+        put_topic(&mut body, &topic("ab"));
+        assert_eq!(
+            decode_frame(TYPE_SUBSCRIBE_REQ, body.freeze()).expect("decodes"),
+            Frame::SubscribeReq {
+                request_id: 1,
+                topic: topic("ab"),
+                resume_after: None,
+            }
+        );
+    }
+
+    #[test]
+    fn reserved_flag_bits_are_ignored() {
+        let mut body = BytesMut::new();
+        body.put_u32(9);
+        body.put_u8(0xFE);
+        put_topic(&mut body, &topic("ab"));
+        assert_eq!(
+            decode_frame(TYPE_SUBSCRIBE_OK, body.freeze()).expect("decodes"),
+            Frame::SubscribeOk {
+                request_id: 9,
+                topic: topic("ab"),
+                ephemeral: false,
+            }
+        );
+    }
+
+    #[test]
+    fn truncated_request_scoped_frames_are_malformed() {
+        for (type_byte, bytes) in [
+            (TYPE_SUBSCRIBE_REQ, &[0u8, 0, 0, 1, 0][..]),
+            (TYPE_SUBSCRIBE_OK, &[0, 0, 0][..]),
+            (TYPE_UNSUBSCRIBE, &[0, 0][..]),
+            (TYPE_UNSUBSCRIBE_OK, &[0, 0, 0, 1][..]),
+            (TYPE_PUBLISH_REQ, &[0, 0, 0, 1, 0, 1, b'a'][..]),
+            (TYPE_PUBLISH_OK, &[0, 0, 0, 1, 0, 0][..]),
+            (
+                TYPE_SUBSCRIPTION_END,
+                &[0x03, 0xF2, 0, 1, b'a', 0, 5, b'x'][..],
+            ),
+            (TYPE_GOAWAY, &[0x0F][..]),
+        ] {
+            let err = decode_frame(type_byte, Bytes::copy_from_slice(bytes))
+                .expect_err("truncated frame must not decode");
+            assert!(
+                matches!(err, ProtocolError::Malformed(_) | ProtocolError::Topic(_)),
+                "type {type_byte:#04x}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn frame_names_and_request_ids() {
+        let req = Frame::PublishReq {
+            request_id: 11,
+            topic: topic("t"),
+            content_type: ContentType::Raw,
+            priority: Priority::Normal,
+            payload: Bytes::new(),
+        };
+        assert_eq!(req.name(), "PUBLISH_REQ");
+        assert_eq!(req.request_id(), Some(11));
+        assert_eq!(Frame::Ping.request_id(), None);
+        assert_eq!(
+            Frame::Error {
+                code: ErrorCode::NotAuthorized,
+                message: String::new(),
+                request_id: Some(3)
+            }
+            .request_id(),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn newer_codes_map_to_older_ones_for_legacy_clients() {
+        assert_eq!(
+            ErrorCode::TopicClosed.for_legacy_client(),
+            ErrorCode::NotAuthorized
+        );
+        assert_eq!(
+            ErrorCode::ShuttingDown.for_legacy_client(),
+            ErrorCode::MalformedFrame
+        );
+        assert_eq!(
+            ErrorCode::PayloadTooLarge.for_legacy_client(),
+            ErrorCode::PayloadTooLarge
+        );
+        for code in 1010..=1014u16 {
+            let parsed = ErrorCode::from_u16(code).expect("known code");
+            assert_eq!(parsed.as_u16(), code);
+            assert!(parsed.for_legacy_client().as_u16() < 1010);
+        }
     }
 
     #[tokio::test]

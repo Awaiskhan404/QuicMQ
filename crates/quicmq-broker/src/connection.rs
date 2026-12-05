@@ -426,6 +426,7 @@ impl ConnectionHandler {
                             .send(Frame::Error {
                                 code: ErrorCode::AuthenticationFailed,
                                 message: reason.clone(),
+                                request_id: None,
                             })
                             .await;
                         // Drain the ERROR to the client before closing, so it
@@ -579,6 +580,7 @@ impl ConnectionHandler {
                         .send(Frame::Error {
                             code: ErrorCode::MalformedFrame,
                             message: "broker shutting down".to_string(),
+                            request_id: None,
                         })
                         .await;
                     return Ok(());
@@ -608,6 +610,7 @@ impl ConnectionHandler {
                         .send(Frame::Error {
                             code: e.code(),
                             message: e.to_string(),
+                            request_id: None,
                         })
                         .await;
                 }
@@ -685,11 +688,30 @@ impl ConnectionHandler {
             }
             // The broker is the receiver, never the sender, of these frames.
             // A client sending them is misbehaving; reject without disconnecting.
-            Frame::Deliver { .. } | Frame::Error { .. } | Frame::AuthOk { .. } => {
+            Frame::Deliver { .. }
+            | Frame::Error { .. }
+            | Frame::AuthOk { .. }
+            | Frame::SubscribeOk { .. }
+            | Frame::UnsubscribeOk { .. }
+            | Frame::PublishOk { .. }
+            | Frame::SubscriptionEnd { .. }
+            | Frame::GoAway { .. } => {
                 let _ = out_tx
                     .send(Frame::Error {
                         code: ErrorCode::MalformedFrame,
                         message: "client sent a broker-only frame type".to_string(),
+                        request_id: None,
+                    })
+                    .await;
+            }
+            Frame::SubscribeReq { request_id, .. }
+            | Frame::Unsubscribe { request_id, .. }
+            | Frame::PublishReq { request_id, .. } => {
+                let _ = out_tx
+                    .send(Frame::Error {
+                        code: ErrorCode::UnknownFrameType,
+                        message: "request-scoped frames are not supported yet".to_string(),
+                        request_id: Some(request_id),
                     })
                     .await;
             }
@@ -711,6 +733,7 @@ impl ConnectionHandler {
                         .send(Frame::Error {
                             code: ErrorCode::MalformedFrame,
                             message: "connection is already authenticated".to_string(),
+                            request_id: None,
                         })
                         .await;
                 }
@@ -751,6 +774,7 @@ impl ConnectionHandler {
                     .send(Frame::Error {
                         code: ErrorCode::MalformedFrame,
                         message: format!("could not subscribe to {topic}: {e}"),
+                        request_id: None,
                     })
                     .await;
                 return Ok(());
@@ -813,6 +837,7 @@ impl ConnectionHandler {
                     .send(Frame::Error {
                         code: ErrorCode::RateLimited,
                         message: "publish rate limit exceeded".to_string(),
+                        request_id: None,
                     })
                     .await;
                 return Ok(());
@@ -829,6 +854,7 @@ impl ConnectionHandler {
                         payload.len(),
                         self.ctx.config.max_payload_bytes
                     ),
+                    request_id: None,
                 })
                 .await;
             return Ok(());
@@ -860,6 +886,7 @@ impl ConnectionHandler {
                     .send(Frame::Error {
                         code: ErrorCode::MalformedFrame,
                         message: format!("publish failed: {e}"),
+                        request_id: None,
                     })
                     .await;
             }
@@ -906,6 +933,7 @@ impl ConnectionHandler {
                 .send(Frame::Error {
                     code: ErrorCode::MalformedFrame,
                     message: format!("REPLAY for {topic} requires an active subscription"),
+                    request_id: None,
                 })
                 .await;
             return Ok(());
@@ -924,6 +952,7 @@ impl ConnectionHandler {
                 .send(Frame::Error {
                     code: ErrorCode::ReplayUnavailable,
                     message: format!("{topic} is an ephemeral topic and keeps no history"),
+                    request_id: None,
                 })
                 .await;
             return Ok(());
@@ -939,6 +968,7 @@ impl ConnectionHandler {
                     .send(Frame::Error {
                         code: ErrorCode::MalformedFrame,
                         message: format!("could not replay {topic}: {e}"),
+                        request_id: None,
                     })
                     .await;
                 return Ok(());
@@ -1095,6 +1125,7 @@ async fn deny(
         .send(Frame::Error {
             code: ErrorCode::NotAuthorized,
             message: format!("{operation} on {topic} not authorized: {}", denied.reason()),
+            request_id: None,
         })
         .await;
 }
@@ -1120,18 +1151,7 @@ fn close_quic(connection: &quinn::Connection, reason: &str) {
 /// Returns a static name for a frame's command type, for the
 /// `connection::handle_command` span's `command` field.
 fn command_name(frame: &Frame) -> &'static str {
-    match frame {
-        Frame::Subscribe { .. } => "SUBSCRIBE",
-        Frame::Publish { .. } => "PUBLISH",
-        Frame::Deliver { .. } => "DELIVER",
-        Frame::Error { .. } => "ERROR",
-        Frame::Ping => "PING",
-        Frame::Pong => "PONG",
-        Frame::Ack { .. } => "ACK",
-        Frame::Replay { .. } => "REPLAY",
-        Frame::Auth { .. } => "AUTH",
-        Frame::AuthOk { .. } => "AUTH_OK",
-    }
+    frame.name()
 }
 
 /// Returns the topic a frame targets as a borrowed `&str`, or `""` for frames
@@ -1141,13 +1161,21 @@ fn frame_topic(frame: &Frame) -> &str {
         Frame::Subscribe { topic }
         | Frame::Publish { topic, .. }
         | Frame::Deliver { topic, .. }
-        | Frame::Replay { topic, .. } => topic.as_str(),
+        | Frame::Replay { topic, .. }
+        | Frame::SubscribeReq { topic, .. }
+        | Frame::SubscribeOk { topic, .. }
+        | Frame::Unsubscribe { topic, .. }
+        | Frame::UnsubscribeOk { topic, .. }
+        | Frame::PublishReq { topic, .. }
+        | Frame::SubscriptionEnd { topic, .. } => topic.as_str(),
         Frame::Error { .. }
         | Frame::Ping
         | Frame::Pong
         | Frame::Ack { .. }
         | Frame::Auth { .. }
-        | Frame::AuthOk { .. } => "",
+        | Frame::AuthOk { .. }
+        | Frame::PublishOk { .. }
+        | Frame::GoAway { .. } => "",
     }
 }
 

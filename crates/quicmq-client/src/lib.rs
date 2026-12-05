@@ -676,8 +676,9 @@ pub(crate) fn auth_verdict(frame: Frame) -> Option<Result<String, ClientError>> 
         Frame::Error {
             code: quicmq_core::ErrorCode::AuthenticationFailed,
             message,
+            ..
         } => Some(Err(ClientError::AuthenticationFailed(message))),
-        Frame::Error { code, message } => Some(Err(ClientError::Rejected { code, message })),
+        Frame::Error { code, message, .. } => Some(Err(ClientError::Rejected { code, message })),
         _ => None,
     }
 }
@@ -705,7 +706,7 @@ impl Inbound {
             } => {
                 route_delivery(&self.routes, msg_id, topic, content_type, priority, payload).await;
             }
-            Frame::Error { code, message } => {
+            Frame::Error { code, message, .. } => {
                 warn!(?code, %message, "broker reported error");
                 // Best-effort surface to `next_error`; if no one is listening
                 // and the channel is full, dropping the report is acceptable.
@@ -868,6 +869,7 @@ mod tests {
         let verdict = auth_verdict(Frame::Error {
             code: ErrorCode::AuthenticationFailed,
             message: "bad token".to_string(),
+            request_id: None,
         });
         assert!(
             matches!(verdict, Some(Err(ClientError::AuthenticationFailed(ref m))) if m == "bad token")
@@ -879,6 +881,7 @@ mod tests {
         let verdict = auth_verdict(Frame::Error {
             code: ErrorCode::UnknownFrameType,
             message: "unknown".to_string(),
+            request_id: None,
         });
         assert!(matches!(
             verdict,

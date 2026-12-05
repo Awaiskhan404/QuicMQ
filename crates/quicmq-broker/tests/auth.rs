@@ -118,7 +118,11 @@ async fn first_frame_other_than_auth_is_rejected_and_closed(wire: Wire) {
     raw.send(&Frame::Subscribe { topic: topic("t") }).await;
 
     match raw.next_frame().await {
-        Some(Frame::Error { code, message }) => {
+        Some(Frame::Error {
+            code,
+            message,
+            request_id: None,
+        }) => {
             assert_eq!(code, ErrorCode::AuthenticationFailed);
             assert!(message.contains("expected AUTH"), "message: {message}");
         }
@@ -163,7 +167,11 @@ async fn silent_client_is_rejected_after_the_auth_timeout(wire: Wire) {
     }
     let started = tokio::time::Instant::now();
     match raw.next_frame().await {
-        Some(Frame::Error { code, message }) => {
+        Some(Frame::Error {
+            code,
+            message,
+            request_id: None,
+        }) => {
             assert_eq!(code, ErrorCode::AuthenticationFailed);
             assert!(message.contains("timed out"), "message: {message}");
         }

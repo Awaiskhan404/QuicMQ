@@ -28,8 +28,23 @@ pub enum ErrorCode {
     /// operation on the topic. The connection stays open.
     NotAuthorized = 1008,
     /// `REPLAY` was requested for a topic that keeps no history (an ephemeral
-    /// topic). The connection stays open.
+    /// topic), or a resumed subscription's history could not be read. The
+    /// connection stays open.
     ReplayUnavailable = 1009,
+    /// The topic has been closed: it accepts no more publishes. Also the code
+    /// of the `SUBSCRIPTION_END` sent to its subscribers.
+    TopicClosed = 1010,
+    /// The topic has been deleted. The code of the `SUBSCRIPTION_END` sent to
+    /// its subscribers.
+    TopicDeleted = 1011,
+    /// The embedding application removed this subscription. The code of the
+    /// `SUBSCRIPTION_END` sent to the subscriber.
+    SubscriptionRevoked = 1012,
+    /// The broker is shutting down. Sent in `GOAWAY`.
+    ShuttingDown = 1013,
+    /// The embedding application closed the connection. Sent in `GOAWAY`
+    /// when it gave no application code of its own.
+    ConnectionClosed = 1014,
 }
 
 impl ErrorCode {
@@ -52,10 +67,39 @@ impl ErrorCode {
             1007 => Some(Self::AuthenticationFailed),
             1008 => Some(Self::NotAuthorized),
             1009 => Some(Self::ReplayUnavailable),
+            1010 => Some(Self::TopicClosed),
+            1011 => Some(Self::TopicDeleted),
+            1012 => Some(Self::SubscriptionRevoked),
+            1013 => Some(Self::ShuttingDown),
+            1014 => Some(Self::ConnectionClosed),
             _ => None,
         }
     }
+
+    /// The code to put in an `ERROR` answering a frame from a client that
+    /// does not use request-scoped frames.
+    ///
+    /// Clients predating codes 1010 and up cannot decode them (an unknown
+    /// code makes the whole `ERROR` malformed to them), so those codes are
+    /// mapped onto the closest older one: a refusal because a topic is closed
+    /// or gone becomes `NOT_AUTHORIZED`, anything else `MALFORMED_FRAME`.
+    pub fn for_legacy_client(self) -> Self {
+        match self {
+            Self::TopicClosed | Self::TopicDeleted | Self::SubscriptionRevoked => {
+                Self::NotAuthorized
+            }
+            Self::ShuttingDown | Self::ConnectionClosed => Self::MalformedFrame,
+            other => other,
+        }
+    }
 }
+
+/// The lowest application-defined close code an embedder may put in a
+/// `GOAWAY`.
+pub const APPLICATION_CODE_MIN: u16 = 4000;
+/// The highest application-defined close code an embedder may put in a
+/// `GOAWAY`.
+pub const APPLICATION_CODE_MAX: u16 = 4999;
 
 /// Errors produced when validating a [`crate::topic::TopicName`].
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
