@@ -167,6 +167,10 @@ subscription is live when its `SUBSCRIBE_OK` arrives.
   embedder), after every message queued before the end.
 - `GOAWAY` tells a client that uses request-scoped frames why the broker is
   about to close its connection (shutdown, or the embedder closing it).
+- `RESYNC` (0x13, `[u16 topic_len][topic][u64 dropped]`) tells the subscriber
+  of an ephemeral topic, in place on the subscription's delivery stream, that
+  `dropped` messages were discarded there because it fell behind. The
+  subscription stays live; the application refreshes its state.
 
 A connection that never sends a request-scoped frame sees exactly the older
 protocol: no new frame types and only error codes up to 1009.
@@ -228,7 +232,9 @@ Each topic is **durable** (the default: written to the WAL before delivery,
 replayable) or **ephemeral** (memory only, never logged, `REPLAY` refused).
 Ephemeral subscribers have a bounded per-priority queue that drops the *oldest*
 message when full, so a stalled consumer never blocks the publisher or other
-subscribers. The class is resolved once per topic from
+subscribers. A request-scoped subscriber is told where it lost messages
+(`RESYNC`; `Subscriber::next_event` returns `SubscriptionEvent::Resync`);
+an older plain subscriber loses them silently. The class is resolved once per topic from
 `BrokerConfig::delivery_classes` — ordered pattern rules plus a default — or
 from an embedder's `DeliveryClassResolver`:
 
@@ -306,6 +312,13 @@ Measured with `cargo bench` (criterion) on an Apple M4 (Mac16,13), macOS 15.
 These are dev/criterion-measured figures; release builds are faster. Reproduce
 with `cargo bench --workspace`.
 
+**Fan-out.** A message's `DELIVER` frame is encoded once and its bytes shared
+by every subscriber (QUIC writes them without copying; WebSocket sends them as
+the binary message). `cargo bench -p quicmq-bench --bench fanout_encode`
+compares this with encoding per subscriber: for 1,000 subscribers of a
+256-byte message, 2 allocations (343 bytes) instead of 6,001 (825 KB), about
+4.6 µs instead of 470-630 µs.
+
 ## Configuration
 
 The broker is configured through `BrokerConfig`. Fields and defaults:
@@ -327,6 +340,28 @@ The broker is configured through `BrokerConfig`. Fields and defaults:
 | `max_auth_token_bytes`   | `usize`                    | `16384`            |
 | `delivery_classes`       | `DeliveryClassRules`       | every topic durable |
 | `ephemeral_queue_capacity` | `usize`                  | `256` (per subscriber, per priority) |
+| `publish_limits`         | `Vec<PublishLimit>`        | empty (none)       |
+| `max_frame_bytes`        | `usize`                    | `8388608` (raised to fit `max_payload_bytes`) |
+| `metric_labels`          | `MetricLabels`             | full topic names and connection ids |
+
+**Publish limits.** Each `PublishLimit` is a `TokenBucket` (`burst`, `refill`
+per `per`) with a `LimitScope`: `Principal` (shared by all of a principal's
+connections), `PrincipalAndTopic`, or `Topic` (shared by every publisher),
+optionally restricted to topics matching a pattern and to one
+`PrincipalKind`. Principal limits are checked before the hooks authorize a
+publish, topic limits after (refused publishes never use a topic's budget).
+A refused publish gets `RATE_LIMITED` (naming the scope and a retry delay)
+and the connection stays open; in-process publishes are never limited.
+
+**Frame size.** A client frame over `max_frame_bytes` is answered with
+`PAYLOAD_TOO_LARGE` and the connection is closed (the frame is not read);
+publishes over `max_payload_bytes` but within the frame limit get the
+correlated `PAYLOAD_TOO_LARGE` and keep the connection.
+
+**Metric labels.** `MetricLabels::bounded(patterns)` labels topics by the
+first matching pattern (else `other`) and drops connection ids, so the number
+of series stays bounded with per-user topics; `TopicLabels::Omitted` drops
+topic labels altogether.
 
 `WebSocketConfig` fields: `listen_addr`; `tls` (`WebSocketTls::BrokerCertificate`
 — `wss://` with the broker certificate, the default — or `WebSocketTls::Plain`

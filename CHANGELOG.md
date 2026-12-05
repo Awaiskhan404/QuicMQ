@@ -8,6 +8,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Slow consumers on ephemeral topics.** New `RESYNC` frame (0x13) sent to a
+  request-scoped subscriber, in place, when its ephemeral queue dropped
+  messages because it fell behind; the subscription stays live. Client:
+  `Subscriber::next_event` / `SubscriptionEvent::Resync { dropped }` (also
+  for the client's own queue overflow), `Subscriber::dropped_messages`;
+  `next()` skips resyncs. `LocalSubscription::dropped_messages`. Metric
+  `resyncs_sent_total`.
+- **Shared fan-out.** A message's `DELIVER` frame is encoded once
+  (`codec::encode_deliver`) and its bytes shared by all subscribers; QUIC
+  writes them with `write_chunk` (no copy). Bench `fanout_encode`.
+- **Publish limits.** `BrokerConfig::publish_limits` (`PublishLimit`,
+  `TokenBucket`, `LimitScope::{Principal, PrincipalAndTopic, Topic}`,
+  pattern and principal-kind filters); `RATE_LIMITED` answers the
+  `PUBLISH_REQ`. Metric `publish_rate_limited_total{scope}`.
+- **Bounded inbound frames.** `BrokerConfig::max_frame_bytes`; an oversized
+  frame gets `PAYLOAD_TOO_LARGE` and closes the connection (previously the
+  QUIC stream was left mid-frame). Metric `oversized_frames_total`.
+- **Bounded metric labels.** `BrokerConfig::metric_labels` (`MetricLabels`,
+  `TopicLabels::{Full, Grouped, Omitted}`, optional connection ids).
 - **Request-scoped frames** (`quicmq-core`, `quicmq-broker`, `quicmq-client`).
   `SUBSCRIBE_REQ`/`SUBSCRIBE_OK` (0x0B/0x0C), `UNSUBSCRIBE`/`UNSUBSCRIBE_OK`
   (0x0D/0x0E), `PUBLISH_REQ`/`PUBLISH_OK` (0x0F/0x10), and a trailing
