@@ -126,6 +126,15 @@ impl CloseReason {
         })
     }
 
+    /// A close the broker decides because the client broke the protocol
+    /// (for example `PAYLOAD_TOO_LARGE` for a frame over the limit).
+    pub(crate) fn protocol(code: ErrorCode, reason: impl Into<String>) -> Self {
+        Self {
+            code: code.as_u16(),
+            reason: reason.into(),
+        }
+    }
+
     /// The broker's own shutdown close.
     pub(crate) fn shutting_down() -> Self {
         Self {

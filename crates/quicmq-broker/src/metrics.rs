@@ -25,6 +25,8 @@
 //! | `messages_dropped_total` | counter | `topic`, `class` (`durable`, `ephemeral`) |
 //! | `subscription_catch_ups_total` | counter | — |
 //! | `resyncs_sent_total` | counter | — |
+//! | `publish_rate_limited_total` | counter | `scope` (`principal`, `principal and topic`, `topic`) |
+//! | `oversized_frames_total` | counter | — |
 //! | `topic_lifecycle_total` | counter | `action` (`created`, `closed`, `deleted`, `released`) |
 //! | `connections_closed_by_embedder_total` | counter | — |
 //!
@@ -100,6 +102,16 @@ pub fn messages_dropped(topic: &str, class: crate::delivery::DeliveryClass, coun
         "class" => class.as_str(),
     )
     .increment(count);
+}
+
+/// Records a publish refused by a publish limit of `scope`.
+pub fn publish_rate_limited(scope: &'static str) {
+    metrics::counter!("publish_rate_limited_total", "scope" => scope).increment(1);
+}
+
+/// Records a connection closed for sending a frame over the size limit.
+pub fn oversized_frame() {
+    metrics::counter!("oversized_frames_total").increment(1);
 }
 
 /// Records a `RESYNC` sent to a subscriber of an ephemeral topic that fell
@@ -187,6 +199,14 @@ fn describe_metrics() {
         "Total messages that expired before delivery, by topic"
     );
     describe_gauge!("active_connections", "Currently active client connections");
+    describe_counter!(
+        "publish_rate_limited_total",
+        "Publishes refused by a publish limit, by the limit's scope"
+    );
+    describe_counter!(
+        "oversized_frames_total",
+        "Connections closed for sending a frame over the size limit"
+    );
     describe_counter!(
         "resyncs_sent_total",
         "RESYNC frames sent to subscribers of ephemeral topics that fell behind"

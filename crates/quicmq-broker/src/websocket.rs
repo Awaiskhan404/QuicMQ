@@ -85,16 +85,14 @@ impl CloseCell {
     }
 }
 
-/// The largest WebSocket message the broker accepts: one maximum-size frame.
-fn max_message_bytes() -> usize {
-    MAX_FRAME_PAYLOAD as usize + FRAME_HEADER_LEN
-}
-
-/// The tungstenite protocol configuration used for every broker WebSocket.
-pub(crate) fn protocol_config() -> WsProtocolConfig {
+/// The tungstenite protocol configuration for a broker WebSocket whose
+/// frames may carry at most `frame_limit` payload bytes: a message may hold
+/// one such frame, so a client cannot make the broker buffer more.
+pub(crate) fn protocol_config(frame_limit: u32) -> WsProtocolConfig {
+    let max_message = frame_limit.min(MAX_FRAME_PAYLOAD) as usize + FRAME_HEADER_LEN;
     WsProtocolConfig::default()
-        .max_message_size(Some(max_message_bytes()))
-        .max_frame_size(Some(max_message_bytes()))
+        .max_message_size(Some(max_message))
+        .max_frame_size(Some(max_message))
 }
 
 /// A bound WebSocket listener, ready to accept once the broker runs.
@@ -147,6 +145,7 @@ pub(crate) async fn accept_loop<F, Fut>(
 pub(crate) async fn handshake(
     stream: TcpStream,
     acceptor: Option<&tokio_rustls::TlsAcceptor>,
+    frame_limit: u32,
 ) -> Result<WebSocketStream<WsIo>, String> {
     let io: WsIo = match acceptor {
         Some(acceptor) => Either::Left(
@@ -157,7 +156,7 @@ pub(crate) async fn handshake(
         ),
         None => Either::Right(stream),
     };
-    tokio_tungstenite::accept_async_with_config(io, Some(protocol_config()))
+    tokio_tungstenite::accept_async_with_config(io, Some(protocol_config(frame_limit)))
         .await
         .map_err(|e| format!("WebSocket handshake failed: {e}"))
 }

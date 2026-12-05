@@ -33,7 +33,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::StreamExt;
-use quicmq_core::codec::MAX_FRAME_PAYLOAD;
 use quicmq_core::{ErrorCode, Frame, MessageId, ProtocolError, TopicName};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -50,7 +49,7 @@ use crate::fanout::SharedMessage;
 use crate::hooks::Hooks;
 use crate::lifecycle::CloseReason;
 use crate::metrics::{self as broker_metrics};
-use crate::rate_limit::PublishRateLimiter;
+use crate::rate_limit::{Limited, PublishLimiter, PublishRateLimiter, Stage};
 use crate::registry::{Registry, SubscribeMode, SubscriberId};
 use crate::transport::{
     delivery_writer_task, is_disconnect, quic_control_writer_task, ControlReader, DeliveryOpener,
@@ -96,6 +95,8 @@ pub(crate) struct BrokerContext {
     pub(crate) hooks: Arc<dyn Hooks>,
     /// Live connections, for embedder control.
     pub(crate) connections: Arc<ConnectionRegistry>,
+    /// The token buckets of [`BrokerConfig::publish_limits`].
+    pub(crate) publish_limits: Arc<PublishLimiter>,
 }
 
 /// Guarantees [`Hooks::on_disconnect`] runs exactly once for a connection that
@@ -408,7 +409,11 @@ impl ConnectionHandler {
             let handshake = tokio::select! {
                 result = tokio::time::timeout(
                     config.handshake_timeout,
-                    crate::websocket::handshake(stream, acceptor.as_ref()),
+                    crate::websocket::handshake(
+                        stream,
+                        acceptor.as_ref(),
+                        self.ctx.config.inbound_frame_limit(),
+                    ),
                 ) => result,
                 _ = self.cancel.cancelled() => return,
             };
@@ -667,9 +672,10 @@ impl ConnectionHandler {
         deliveries: &DeliveryOpener,
         state: &mut ConnState,
     ) -> Result<LoopExit, ConnError> {
+        let frame_limit = self.ctx.config.inbound_frame_limit();
         loop {
             let frame = tokio::select! {
-                read = reader.read_frame(MAX_FRAME_PAYLOAD) => read,
+                read = reader.read_frame(frame_limit) => read,
                 ended = state.ended_rx.recv() => {
                     // `state` holds a sender, so this never yields `None`.
                     if let Some(ended) = ended {
@@ -740,6 +746,27 @@ impl ConnectionHandler {
                 Err(ProtocolError::Io(e)) if is_disconnect(&e) => {
                     debug!(error = %e, "client disconnected");
                     return Ok(LoopExit::ClientGone);
+                }
+                // The frame's body was not read, so the stream cannot be
+                // parsed any further: tell the client why and close.
+                Err(ProtocolError::FrameTooLarge(len, max)) => {
+                    warn!(
+                        len,
+                        max, "closing a connection that sent an oversized frame"
+                    );
+                    broker_metrics::oversized_frame();
+                    let reason = format!("frame of {len} bytes exceeds the {max}-byte limit");
+                    send_error(out_tx, ErrorCode::PayloadTooLarge, reason.clone(), None).await;
+                    let close = CloseReason::protocol(ErrorCode::PayloadTooLarge, reason);
+                    if state.request_scoped {
+                        let _ = out_tx
+                            .send(Frame::GoAway {
+                                code: close.code(),
+                                reason: close.reason().to_string(),
+                            })
+                            .await;
+                    }
+                    return Ok(LoopExit::Closed(close));
                 }
                 Err(e) => {
                     // A genuine protocol error (unknown frame type, bad length
@@ -1089,6 +1116,15 @@ impl ConnectionHandler {
             }
         }
 
+        if let Err(limited) =
+            self.ctx
+                .publish_limits
+                .check(Stage::BeforeAuthorization, &state.principal, &topic)
+        {
+            rate_limited(out_tx, &topic, limited, request_id).await;
+            return Ok(());
+        }
+
         if payload.len() > self.ctx.config.max_payload_bytes {
             warn!(%topic, len = payload.len(), "rejecting oversized payload");
             send_error(
@@ -1112,6 +1148,15 @@ impl ConnectionHandler {
             .await
         {
             deny(out_tx, "publish", &topic, &denied, request_id).await;
+            return Ok(());
+        }
+
+        if let Err(limited) =
+            self.ctx
+                .publish_limits
+                .check(Stage::AfterAuthorization, &state.principal, &topic)
+        {
+            rate_limited(out_tx, &topic, limited, request_id).await;
             return Ok(());
         }
 
@@ -1515,6 +1560,30 @@ async fn acquire_publish_permit(limiter: &mut PublishRateLimiter) -> bool {
     limiter.try_acquire().await
 }
 
+/// Reports a publish refused by a [`PublishLimit`](crate::PublishLimit) and
+/// records it.
+async fn rate_limited(
+    out_tx: &FrameSender,
+    topic: &TopicName,
+    limited: Limited,
+    request_id: Option<u32>,
+) {
+    debug!(%topic, scope = limited.scope.as_str(), "publish rate limited");
+    broker_metrics::publish_rate_limited(limited.scope.as_str());
+    // Round up, so a client that waits this long finds a token.
+    let retry_ms = limited.retry_after.as_millis().saturating_add(1);
+    send_error(
+        out_tx,
+        ErrorCode::RateLimited,
+        format!(
+            "publish rate limit exceeded ({}); retry in {retry_ms} ms",
+            limited.scope.as_str()
+        ),
+        request_id,
+    )
+    .await;
+}
+
 /// Reports an authorization denial to the client and records it.
 async fn deny(
     out_tx: &FrameSender,
@@ -1617,10 +1686,10 @@ enum ConnError {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use quicmq_core::codec::MAX_FRAME_PAYLOAD;
     use quicmq_core::{ContentType, Message, MessageId, Priority, TopicName};
 
     use super::*;
-    use crate::delivery::DeliveryClass;
     use crate::registry::PriorityReceiver;
     use crate::transport::Outbound;
 

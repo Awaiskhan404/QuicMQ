@@ -54,6 +54,120 @@ pub struct RateLimitConfig {
     pub per_duration: Duration,
 }
 
+/// A token bucket: up to `burst` operations at once, refilled at `refill`
+/// tokens every `per`.
+///
+/// Each operation takes one token; an operation that finds no token is
+/// refused. An idle bucket refills up to `burst`, so a client may burst after
+/// a quiet period but cannot exceed `refill / per` on average.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenBucket {
+    /// The bucket's capacity: how many operations may happen at once. At
+    /// least 1.
+    pub burst: u32,
+    /// Tokens added every `per`. At least 1.
+    pub refill: u32,
+    /// The refill period. At least 1 ms.
+    pub per: Duration,
+}
+
+impl TokenBucket {
+    /// A bucket of `burst` tokens refilled at `per_second` tokens a second.
+    pub fn per_second(burst: u32, per_second: u32) -> Self {
+        Self {
+            burst,
+            refill: per_second,
+            per: Duration::from_secs(1),
+        }
+    }
+
+    /// The refill rate in tokens per second, with the documented minimums
+    /// applied.
+    pub(crate) fn rate_per_second(&self) -> f64 {
+        let per = self.per.max(Duration::from_millis(1)).as_secs_f64();
+        f64::from(self.refill.max(1)) / per
+    }
+
+    /// The capacity with its minimum applied.
+    pub(crate) fn capacity(&self) -> f64 {
+        f64::from(self.burst.max(1))
+    }
+}
+
+/// Which publishes share one [`PublishLimit`] bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LimitScope {
+    /// One bucket per principal, across all of its connections and every
+    /// topic the limit covers. Checked before the publish is authorized
+    /// ([`Hooks::authorize_publish`](crate::Hooks::authorize_publish)), so it
+    /// also bounds how often a principal can make the hooks work.
+    Principal,
+    /// One bucket per principal and topic. Checked after the publish is
+    /// authorized.
+    PrincipalAndTopic,
+    /// One bucket per topic, shared by every publisher. Checked after the
+    /// publish is authorized, so publishes the hooks refuse never use up a
+    /// topic's budget.
+    Topic,
+}
+
+impl LimitScope {
+    /// A short name for error messages and metric labels.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LimitScope::Principal => "principal",
+            LimitScope::PrincipalAndTopic => "principal and topic",
+            LimitScope::Topic => "topic",
+        }
+    }
+}
+
+/// A publish rate limit for network connections.
+///
+/// Configured in [`BrokerConfig::publish_limits`]. A publish is refused with
+/// `RATE_LIMITED` (the `ERROR` names the limit's scope and when to retry) if
+/// any limit that covers it has no token left; the connection stays open.
+/// In-process publishes through a [`BrokerHandle`](crate::BrokerHandle) are
+/// never limited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishLimit {
+    /// Which publishes share a bucket.
+    pub scope: LimitScope,
+    /// Only publishes to topics matching this pattern count against the
+    /// limit; `None` covers every topic.
+    pub topics: Option<quicmq_core::TopicPattern>,
+    /// Only principals of this kind are limited; `None` limits every
+    /// principal.
+    pub principal_kind: Option<crate::PrincipalKind>,
+    /// The bucket each key gets.
+    pub bucket: TokenBucket,
+}
+
+impl PublishLimit {
+    /// A limit of `scope` over every topic and every principal.
+    pub fn new(scope: LimitScope, bucket: TokenBucket) -> Self {
+        Self {
+            scope,
+            topics: None,
+            principal_kind: None,
+            bucket,
+        }
+    }
+
+    /// Restricts the limit to topics matching `pattern`.
+    pub fn for_topics(mut self, pattern: quicmq_core::TopicPattern) -> Self {
+        self.topics = Some(pattern);
+        self
+    }
+
+    /// Restricts the limit to principals of `kind`.
+    pub fn for_principal_kind(mut self, kind: crate::PrincipalKind) -> Self {
+        self.principal_kind = Some(kind);
+        self
+    }
+}
+
 /// The default time a connection has to authenticate when the broker has an
 /// authenticator: from accept to a verified `AUTH` frame.
 pub const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -163,6 +277,21 @@ pub struct BrokerConfig {
     /// The default per-connection publish rate limit. `None` disables rate
     /// limiting: every connection may publish without throttling.
     pub default_rate_limit: Option<RateLimitConfig>,
+    /// Token-bucket publish limits per principal, per topic, or per
+    /// principal and topic ([`PublishLimit`]). Empty (the default) imposes
+    /// none. Applied to network publishes on both transports, in addition
+    /// to [`default_rate_limit`](Self::default_rate_limit).
+    pub publish_limits: Vec<PublishLimit>,
+    /// The largest frame the broker reads from a client, in bytes (its
+    /// payload, after the 5-byte header). Bounds what one connection can
+    /// make the broker buffer. A client that sends a larger frame gets a
+    /// `PAYLOAD_TOO_LARGE` error and is disconnected, since the rest of the
+    /// frame is never read. Raised if needed to fit a publish of
+    /// [`max_payload_bytes`](Self::max_payload_bytes) (so oversized
+    /// publishes below this limit get the ordinary, correlated
+    /// `PAYLOAD_TOO_LARGE` and the connection stays open), and capped at
+    /// [`quicmq_core::codec::MAX_FRAME_PAYLOAD`] (the default).
+    pub max_frame_bytes: usize,
     /// WAL batch configuration. `None` means immediate fsync per message (safer,
     /// slower). `Some` enables batched WAL writes, where non-critical messages
     /// are fsynced together; `Priority::Critical` always fsyncs immediately.
@@ -189,7 +318,22 @@ pub struct BrokerConfig {
     pub ephemeral_queue_capacity: usize,
 }
 
+/// The most a `PUBLISH_REQ` frame adds to its payload: request id, topic
+/// length and the longest topic, content type and priority.
+const PUBLISH_FRAME_OVERHEAD: usize = 4 + 2 + quicmq_core::topic::MAX_TOPIC_BYTES + 2;
+
 impl BrokerConfig {
+    /// The frame size limit the broker enforces: [`max_frame_bytes`](Self::max_frame_bytes),
+    /// raised to fit a maximum publish, capped at the codec's ceiling.
+    pub(crate) fn inbound_frame_limit(&self) -> u32 {
+        let ceiling = quicmq_core::codec::MAX_FRAME_PAYLOAD;
+        let wanted = self.max_frame_bytes.max(
+            self.max_payload_bytes
+                .saturating_add(PUBLISH_FRAME_OVERHEAD),
+        );
+        u32::try_from(wanted).unwrap_or(ceiling).min(ceiling)
+    }
+
     /// Creates a development configuration: the given listen address, a
     /// self-signed certificate, default payload and channel limits, a WAL
     /// directory of `./quicmq-wal`, and metrics and rate limiting disabled.
@@ -203,6 +347,8 @@ impl BrokerConfig {
             max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
             metrics_addr: None,
             default_rate_limit: None,
+            publish_limits: Vec::new(),
+            max_frame_bytes: quicmq_core::codec::MAX_FRAME_PAYLOAD as usize,
             batch: None,
             priority_channel_capacity: DEFAULT_PRIORITY_CHANNEL_CAPACITY,
             websocket: None,

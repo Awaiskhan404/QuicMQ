@@ -40,8 +40,8 @@ mod websocket;
 
 pub use auth::{AuthError, Authenticator, ConnectionInfo, Principal, PrincipalKind};
 pub use config::{
-    BrokerConfig, CertificateConfig, RateLimitConfig, WebSocketConfig, WebSocketTls,
-    DEFAULT_EPHEMERAL_QUEUE_CAPACITY,
+    BrokerConfig, CertificateConfig, LimitScope, PublishLimit, RateLimitConfig, TokenBucket,
+    WebSocketConfig, WebSocketTls, DEFAULT_EPHEMERAL_QUEUE_CAPACITY,
 };
 pub use delivery::{
     DeliveryClass, DeliveryClassResolver, DeliveryClassRules, UnknownDeliveryClass,

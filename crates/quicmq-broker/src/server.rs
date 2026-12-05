@@ -18,6 +18,7 @@ use crate::delivery::DeliveryClassResolver;
 use crate::error::BrokerError;
 use crate::handle::BrokerHandle;
 use crate::hooks::{AllowAll, Hooks};
+use crate::rate_limit::PublishLimiter;
 use crate::registry::Registry;
 use crate::tls;
 use crate::websocket::WsListener;
@@ -25,6 +26,9 @@ use crate::websocket::WsListener;
 /// How long [`Broker::run`] waits, after shutdown is requested, for in-flight
 /// connection handlers to finish their teardown.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
+/// How often idle publish-limit buckets are dropped.
+const LIMIT_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// A running quicmq broker.
 ///
@@ -46,6 +50,8 @@ pub struct Broker {
     hooks: Arc<dyn Hooks>,
     /// Live connections, shared with every [`BrokerHandle`].
     connections: Arc<ConnectionRegistry>,
+    /// The token buckets of [`BrokerConfig::publish_limits`].
+    publish_limits: Arc<PublishLimiter>,
 }
 
 impl Broker {
@@ -113,6 +119,7 @@ impl Broker {
         .with_ephemeral_capacity(config.ephemeral_queue_capacity);
         registry.set_resolver(Arc::new(config.delivery_classes.clone()));
         let registry = Arc::new(registry);
+        let publish_limits = Arc::new(PublishLimiter::new(config.publish_limits.clone()));
         Ok(Self {
             endpoint,
             websocket,
@@ -123,6 +130,7 @@ impl Broker {
             authenticator: None,
             hooks: Arc::new(AllowAll),
             connections: Arc::new(ConnectionRegistry::default()),
+            publish_limits,
         })
     }
 
@@ -237,6 +245,23 @@ impl Broker {
             authenticator: self.authenticator.clone(),
             hooks: Arc::clone(&self.hooks),
             connections: Arc::clone(&self.connections),
+            publish_limits: Arc::clone(&self.publish_limits),
+        });
+
+        // Idle publish-limit buckets carry no state; drop them now and then.
+        let sweeper = (!self.publish_limits.is_empty()).then(|| {
+            let limits = Arc::clone(&self.publish_limits);
+            let cancel = self.cancel.child_token();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(LIMIT_SWEEP_INTERVAL);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = tick.tick() => limits.sweep(),
+                        _ = cancel.cancelled() => return,
+                    }
+                }
+            })
         });
 
         let websocket_task = match self.websocket.take() {
@@ -305,6 +330,9 @@ impl Broker {
         // `wait_idle` above has already signalled it to stop; await its task so
         // shutdown is clean. A JoinError is not actionable here.
         if let Some(task) = metrics_task {
+            let _ = task.await;
+        }
+        if let Some(task) = sweeper {
             let _ = task.await;
         }
 

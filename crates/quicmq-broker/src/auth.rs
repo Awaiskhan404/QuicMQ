@@ -83,6 +83,12 @@ impl Principal {
         &self.id
     }
 
+    /// The id as the shared string the principal holds (cloning it is a
+    /// reference-count bump).
+    pub(crate) fn shared_id(&self) -> &Arc<str> {
+        &self.id
+    }
+
     /// The principal's kind.
     pub fn kind(&self) -> &PrincipalKind {
         &self.kind
