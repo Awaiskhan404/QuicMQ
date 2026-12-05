@@ -67,4 +67,14 @@ pub enum BrokerError {
     /// The broker has been shut down; in-process operations are refused.
     #[error("broker has shut down")]
     ShutDown,
+
+    /// The topic is closed (or was deleted while the operation waited for
+    /// it) and accepts no publishes.
+    #[error("topic {topic} is closed: {reason}")]
+    TopicClosed {
+        /// The topic.
+        topic: String,
+        /// The reason given when it was closed.
+        reason: String,
+    },
 }

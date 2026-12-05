@@ -42,11 +42,13 @@ use uuid::Uuid;
 
 use crate::auth::{Authenticator, ConnectionInfo, Principal};
 use crate::config::BrokerConfig;
+use crate::cursor::{Cursor, Next};
 use crate::delivery::DeliveryClass;
+use crate::error::BrokerError;
 use crate::hooks::Hooks;
 use crate::metrics::{self as broker_metrics};
 use crate::rate_limit::PublishRateLimiter;
-use crate::registry::{Registry, SubscriberId, SubscriberReceiver};
+use crate::registry::{Registry, SubscribeMode, SubscriberId};
 use crate::transport::{
     delivery_writer_task, is_disconnect, quic_control_writer_task, ControlReader, DeliveryOpener,
     TransportKind,
@@ -68,6 +70,10 @@ const EPHEMERAL_DELIVERY_CAPACITY: usize = 8;
 
 /// Capacity of the control stream's outbound frame channel.
 const CONTROL_CAPACITY: usize = 256;
+
+/// Capacity of the channel on which forwarders report subscriptions the
+/// broker ended (topic closed or deleted, subscription revoked).
+const ENDED_CAPACITY: usize = 64;
 
 /// How long teardown waits for the control writer to flush queued frames (for
 /// example a final `ERROR`) before abandoning it.
@@ -155,6 +161,16 @@ struct ConnState {
     /// configured with a default rate limit. Owned here and never shared, so
     /// the single-threaded poll-based driving in `handle_publish` is sound.
     rate_limiter: Option<PublishRateLimiter>,
+    /// Handed to each forwarder, to report a subscription the broker ended.
+    ended_tx: mpsc::Sender<Ended>,
+    /// Drained by the command loop, which then drops the subscription.
+    ended_rx: mpsc::Receiver<Ended>,
+}
+
+/// A subscription whose forwarder stopped because the broker ended it.
+struct Ended {
+    topic: TopicName,
+    subscriber_id: SubscriberId,
 }
 
 /// The result of the authentication step.
@@ -195,6 +211,17 @@ impl Subscription {
         self.forwarder.abort();
         drop(self.delivery_tx);
         self.writer.abort();
+        registry.unsubscribe(&self.topic, self.subscriber_id);
+        broker_metrics::subscription_closed(self.topic.as_str());
+    }
+
+    /// Drops a subscription the broker ended, whose forwarder has already
+    /// returned. Unlike [`shutdown`](Self::shutdown) the writer is left to
+    /// flush what is queued — the last messages and, for a request-scoped
+    /// subscription, its `SUBSCRIPTION_END` — and then finish the stream; it
+    /// ends on its own once the last sender is gone.
+    fn finish(self, registry: &Registry) {
+        drop(self.delivery_tx);
         registry.unsubscribe(&self.topic, self.subscriber_id);
         broker_metrics::subscription_closed(self.topic.as_str());
     }
@@ -468,6 +495,7 @@ impl ConnectionHandler {
                 .await;
         }
 
+        let (ended_tx, ended_rx) = mpsc::channel(ENDED_CAPACITY);
         let mut state = ConnState {
             principal,
             auth_acknowledged,
@@ -478,6 +506,8 @@ impl ConnectionHandler {
                 .default_rate_limit
                 .as_ref()
                 .map(PublishRateLimiter::new),
+            ended_tx,
+            ended_rx,
         };
 
         let result = self
@@ -574,6 +604,13 @@ impl ConnectionHandler {
         loop {
             let frame = tokio::select! {
                 read = reader.read_frame(MAX_FRAME_PAYLOAD) => read,
+                ended = state.ended_rx.recv() => {
+                    // `state` holds a sender, so this never yields `None`.
+                    if let Some(ended) = ended {
+                        self.drop_ended(ended, state);
+                    }
+                    continue;
+                }
                 _ = self.cancel.cancelled() => {
                     // Graceful broker shutdown: tell the client and stop.
                     let _ = out_tx
@@ -618,6 +655,21 @@ impl ConnectionHandler {
         }
     }
 
+    /// Drops the subscription a forwarder reported as ended by the broker,
+    /// unless it has since been replaced.
+    fn drop_ended(&self, ended: Ended, state: &mut ConnState) {
+        let current = state
+            .subscriptions
+            .get(&ended.topic)
+            .is_some_and(|sub| sub.subscriber_id == ended.subscriber_id);
+        if current {
+            if let Some(sub) = state.subscriptions.remove(&ended.topic) {
+                debug!(topic = %ended.topic, "subscription ended by the broker");
+                sub.finish(&self.ctx.registry);
+            }
+        }
+    }
+
     /// Acts on a single decoded frame.
     ///
     /// Each command is handled inside a `connection::handle_command` span whose
@@ -651,14 +703,8 @@ impl ConnectionHandler {
     ) -> Result<(), ConnError> {
         match frame {
             Frame::Subscribe { topic } => {
-                self.handle_subscribe(
-                    topic,
-                    out_tx,
-                    deliveries,
-                    &state.principal,
-                    &mut state.subscriptions,
-                )
-                .await?;
+                self.handle_subscribe(topic, out_tx, deliveries, state)
+                    .await?;
             }
             Frame::Publish {
                 topic,
@@ -749,40 +795,83 @@ impl ConnectionHandler {
         topic: TopicName,
         out_tx: &mpsc::Sender<Frame>,
         deliveries: &DeliveryOpener,
-        principal: &Principal,
-        subscriptions: &mut HashMap<TopicName, Subscription>,
+        state: &mut ConnState,
     ) -> Result<(), ConnError> {
         debug!("subscribe");
 
         // A repeat SUBSCRIBE on the same connection/topic is a no-op: the first
         // subscription's stream already carries every message.
-        if subscriptions.contains_key(&topic) {
+        if state.subscriptions.contains_key(&topic) {
             debug!("already subscribed on this connection; ignoring");
             return Ok(());
         }
 
-        if let Err(denied) = self.ctx.hooks.authorize_subscribe(principal, &topic).await {
-            deny(out_tx, "subscribe", &topic, &denied).await;
+        if let Err(denied) = self
+            .ctx
+            .hooks
+            .authorize_subscribe(&state.principal, &topic)
+            .await
+        {
+            deny(out_tx, "subscribe", &topic, &denied, None).await;
             return Ok(());
         }
 
-        let subscription = match self.ctx.registry.subscribe(&topic).await {
+        let subscription = match self
+            .ctx
+            .registry
+            .subscribe(&topic, SubscribeMode::Legacy)
+            .await
+        {
             Ok(s) => s,
             Err(e) => {
                 warn!(error = %e, "failed to open subscription");
-                let _ = out_tx
-                    .send(Frame::Error {
-                        code: ErrorCode::MalformedFrame,
-                        message: format!("could not subscribe to {topic}: {e}"),
-                        request_id: None,
-                    })
-                    .await;
+                send_error(
+                    out_tx,
+                    ErrorCode::MalformedFrame,
+                    format!("could not subscribe to {topic}: {e}"),
+                    None,
+                )
+                .await;
                 return Ok(());
             }
         };
+        // A closed topic has nothing live to offer a plain SUBSCRIBE.
+        if let Some(end) = subscription.end.get() {
+            send_error(
+                out_tx,
+                end.code(),
+                format!("subscribe on {topic} refused: {}", end.reason()),
+                None,
+            )
+            .await;
+            return Ok(());
+        }
 
+        self.start_subscription(subscription, topic, None, None, deliveries, state)
+            .await
+    }
+
+    /// Opens a subscription's delivery sink and starts its writer and
+    /// forwarder. `opening` is sent on the sink before any message (the
+    /// `SUBSCRIBE_OK` of a request-scoped subscription, which also makes the
+    /// subscription request-scoped).
+    async fn start_subscription(
+        &self,
+        subscription: crate::registry::Subscription,
+        topic: TopicName,
+        resume_after: Option<MessageId>,
+        opening: Option<Frame>,
+        deliveries: &DeliveryOpener,
+        state: &mut ConnState,
+    ) -> Result<(), ConnError> {
         // Dedicated sink for this topic's deliveries.
-        let sink = deliveries.open().await?;
+        let sink = match deliveries.open().await {
+            Ok(sink) => sink,
+            Err(e) => {
+                self.ctx.registry.unsubscribe(&topic, subscription.id);
+                return Err(e.into());
+            }
+        };
         let capacity = match subscription.class {
             DeliveryClass::Durable => DELIVERY_CAPACITY,
             DeliveryClass::Ephemeral => EPHEMERAL_DELIVERY_CAPACITY,
@@ -793,21 +882,35 @@ impl ConnectionHandler {
             delivery_rx,
             self.cancel.child_token(),
         ));
+        let subscriber_id = subscription.id;
+        let cursor = Cursor::new(
+            subscription,
+            Arc::clone(&self.ctx.registry),
+            topic.clone(),
+            resume_after,
+        );
         // The forwarder records each live delivery against this connection's id
         // (the `subscriber_id` metric label), so per-subscriber delivery rates
         // are visible.
         let forwarder = tokio::spawn(forwarder_task(
-            subscription.receiver,
+            cursor,
             delivery_tx.clone(),
-            self.connection_id,
+            ForwarderSetup {
+                topic: topic.clone(),
+                subscriber_id,
+                connection_id: self.connection_id,
+                request_scoped: opening.is_some(),
+                opening,
+                ended: state.ended_tx.clone(),
+            },
             self.cancel.child_token(),
         ));
 
         broker_metrics::subscription_opened(topic.as_str());
-        subscriptions.insert(
+        state.subscriptions.insert(
             topic.clone(),
             Subscription {
-                subscriber_id: subscription.id,
+                subscriber_id,
                 topic,
                 delivery_tx,
                 forwarder,
@@ -866,17 +969,27 @@ impl ConnectionHandler {
             .authorize_publish(&state.principal, &topic)
             .await
         {
-            deny(out_tx, "publish", &topic, &denied).await;
+            deny(out_tx, "publish", &topic, &denied, None).await;
             return Ok(());
         }
 
         match self
             .ctx
             .registry
-            .publish(topic, content_type, priority, payload)
+            .publish(topic.clone(), content_type, priority, payload)
             .await
         {
             Ok((msg_id, delivered)) => debug!(%msg_id, delivered, "published"),
+            Err(BrokerError::TopicClosed { reason, .. }) => {
+                debug!(%topic, "publish refused: topic is closed");
+                send_error(
+                    out_tx,
+                    ErrorCode::TopicClosed,
+                    format!("publish on {topic} refused: topic is closed: {reason}"),
+                    None,
+                )
+                .await;
+            }
             Err(e) => {
                 // A WAL failure means we cannot guarantee durability; surface it
                 // rather than silently dropping or delivering a non-durable
@@ -943,7 +1056,7 @@ impl ConnectionHandler {
         // the same check — re-evaluated now, since policy may have changed
         // since the SUBSCRIBE.
         if let Err(denied) = self.ctx.hooks.authorize_subscribe(principal, &topic).await {
-            deny(out_tx, "replay", &topic, &denied).await;
+            deny(out_tx, "replay", &topic, &denied, None).await;
             return Ok(());
         }
 
@@ -988,37 +1101,78 @@ impl ConnectionHandler {
     }
 }
 
-/// Drains a subscriber's queue in strict priority order and forwards each
-/// message as a `DELIVER` frame onto the topic's delivery channel.
+/// What a forwarder needs besides its cursor and channel.
+struct ForwarderSetup {
+    topic: TopicName,
+    subscriber_id: SubscriberId,
+    /// Labels `messages_delivered_total`.
+    connection_id: Uuid,
+    /// Whether the subscription was made with `SUBSCRIBE_REQ`, so its client
+    /// understands `SUBSCRIBE_OK` and `SUBSCRIPTION_END`.
+    request_scoped: bool,
+    /// Sent before any message.
+    opening: Option<Frame>,
+    /// Where to report that the broker ended the subscription.
+    ended: mpsc::Sender<Ended>,
+}
+
+/// Moves a subscription's messages, in the order its [`Cursor`] yields them
+/// (priority order for plain subscriptions, id order with WAL catch-up for
+/// ordered ones), onto the topic's delivery channel as `DELIVER` frames, so
+/// backpressure from a slow client stops here and never reaches the publisher.
 ///
-/// Priority ordering is the receiver's job (see
-/// [`SubscriberReceiver::recv`]); this task only moves messages from the
-/// subscriber's queue to its delivery sink, so backpressure from a slow client
-/// stops here and never reaches the publisher.
+/// When the broker ends the subscription, a request-scoped subscriber gets a
+/// final `SUBSCRIPTION_END`, and the command loop is told to drop it.
 ///
 /// `connection_id` labels the `messages_delivered_total` counter as the
 /// `subscriber_id`, so deliveries are attributable to the connection that
 /// received them.
 async fn forwarder_task(
-    mut rx: SubscriberReceiver,
+    mut cursor: Cursor,
     delivery_tx: mpsc::Sender<Frame>,
-    connection_id: Uuid,
+    setup: ForwarderSetup,
     cancel: CancellationToken,
 ) {
+    if let Some(opening) = setup.opening {
+        if delivery_tx.send(opening).await.is_err() {
+            return;
+        }
+    }
     loop {
         let next = tokio::select! {
             biased;
             _ = cancel.cancelled() => return,
-            next = rx.recv() => next,
+            next = cursor.next() => next,
         };
         match next {
-            Some(message) => {
-                if !forward(&delivery_tx, message, connection_id).await {
+            Next::Message(message) => {
+                if !forward(&delivery_tx, message, setup.connection_id).await {
                     return;
                 }
             }
-            // The subscriber slot is gone and everything queued is drained.
-            None => return,
+            // The queue closed without a reason: an unsubscribe or teardown,
+            // which drops the subscription itself.
+            Next::End(None) => return,
+            Next::End(Some(end)) => {
+                if setup.request_scoped {
+                    let _ = delivery_tx
+                        .send(Frame::SubscriptionEnd {
+                            topic: setup.topic.clone(),
+                            code: end.code().as_u16(),
+                            reason: end.reason().to_string(),
+                        })
+                        .await;
+                }
+                let ended = Ended {
+                    topic: setup.topic,
+                    subscriber_id: setup.subscriber_id,
+                };
+                tokio::select! {
+                    _ = setup.ended.send(ended) => {}
+                    _ = cancel.cancelled() => {}
+                }
+                return;
+            }
         }
     }
 }
@@ -1118,14 +1272,38 @@ async fn deny(
     operation: &'static str,
     topic: &TopicName,
     denied: &crate::hooks::Denied,
+    request_id: Option<u32>,
 ) {
     debug!(operation, %topic, reason = denied.reason(), "not authorized");
     broker_metrics::authorization_denied(operation);
+    send_error(
+        out_tx,
+        ErrorCode::NotAuthorized,
+        format!("{operation} on {topic} not authorized: {}", denied.reason()),
+        request_id,
+    )
+    .await;
+}
+
+/// Sends an `ERROR`. One answering a request-scoped frame carries its
+/// `request_id` and any code; one answering a plain frame uses only codes a
+/// client predating request-scoped frames can decode
+/// ([`ErrorCode::for_legacy_client`]).
+async fn send_error(
+    out_tx: &mpsc::Sender<Frame>,
+    code: ErrorCode,
+    message: String,
+    request_id: Option<u32>,
+) {
+    let code = match request_id {
+        Some(_) => code,
+        None => code.for_legacy_client(),
+    };
     let _ = out_tx
         .send(Frame::Error {
-            code: ErrorCode::NotAuthorized,
-            message: format!("{operation} on {topic} not authorized: {}", denied.reason()),
-            request_id: None,
+            code,
+            message,
+            request_id,
         })
         .await;
 }
@@ -1232,9 +1410,23 @@ mod tests {
     /// dropped first so the forwarder drains the buffered messages and then ends.
     async fn drain(rx: PriorityReceiver) -> Vec<Bytes> {
         let (delivery_tx, mut delivery_rx) = mpsc::channel::<Frame>(64);
+        let (ended, _ended_rx) = mpsc::channel(1);
         let cancel = CancellationToken::new();
         // The forwarder ends once every channel is closed and drained.
-        forwarder_task(rx.into(), delivery_tx, Uuid::nil(), cancel).await;
+        forwarder_task(
+            Cursor::plain(rx.into()),
+            delivery_tx,
+            ForwarderSetup {
+                topic: TopicName::new("t").expect("valid topic"),
+                subscriber_id: SubscriberId::for_tests(0),
+                connection_id: Uuid::nil(),
+                request_scoped: false,
+                opening: None,
+                ended,
+            },
+            cancel,
+        )
+        .await;
         let mut out = Vec::new();
         while let Ok(frame) = delivery_rx.try_recv() {
             if let Frame::Deliver { payload, .. } = frame {

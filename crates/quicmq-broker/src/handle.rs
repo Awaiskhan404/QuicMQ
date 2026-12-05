@@ -8,9 +8,11 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::config::BrokerConfig;
+use crate::cursor::{Cursor, Next};
 use crate::delivery::DeliveryClass;
 use crate::error::BrokerError;
-use crate::registry::{Registry, SubscriberId, SubscriberReceiver};
+use crate::lifecycle::{SubscribeOptions, SubscriptionEnd, TopicInfo};
+use crate::registry::{Registry, SubscribeMode, SubscriberId};
 
 /// In-process access to a broker, for applications that embed it.
 ///
@@ -25,6 +27,11 @@ use crate::registry::{Registry, SubscriberId, SubscriberReceiver};
 /// delivery class (durable topics are logged before delivery; ephemeral ones
 /// are not), the payload size limit, priority ordering, and fan-out to network
 /// and in-process subscribers alike.
+///
+/// A handle also manages topic lifecycles: [`create_topic`](Self::create_topic),
+/// [`close_topic`](Self::close_topic), [`delete_topic`](Self::delete_topic)
+/// (which removes the topic's WAL segments) and
+/// [`release_topic`](Self::release_topic).
 ///
 /// Because a handle can exist before the broker runs, hooks can hold one —
 /// for example to publish to a principal's topic from
@@ -121,8 +128,8 @@ impl BrokerHandle {
     ///
     /// [`BrokerError::PayloadTooLarge`] if `payload` exceeds
     /// [`BrokerConfig::max_payload_bytes`]; [`BrokerError::ShutDown`] once the
-    /// broker has been shut down; [`BrokerError::Wal`] if a durable topic's
-    /// log cannot be written.
+    /// broker has been shut down; [`BrokerError::TopicClosed`] if the topic is
+    /// closed; [`BrokerError::Wal`] if a durable topic's log cannot be written.
     pub async fn publish_typed(
         &self,
         topic: TopicName,
@@ -148,27 +155,154 @@ impl BrokerHandle {
 
     /// Subscribes to `topic` in-process. The returned subscription receives
     /// every message published to the topic from now on, by network clients
-    /// and in-process publishers alike, until it is dropped.
+    /// and in-process publishers alike, until it is dropped or the broker ends
+    /// it (topic closed or deleted).
+    ///
+    /// Messages arrive highest priority first; for a durable topic a full
+    /// queue misses new messages. Use [`subscribe_with`](Self::subscribe_with)
+    /// for id-ordered delivery that never misses a message and can resume.
     ///
     /// # Errors
     ///
     /// [`BrokerError::ShutDown`] once the broker has been shut down;
     /// [`BrokerError::Wal`] if a new durable topic's log cannot be opened.
     pub async fn subscribe(&self, topic: TopicName) -> Result<LocalSubscription, BrokerError> {
+        self.subscribe_mode(topic, SubscribeMode::Legacy, None)
+            .await
+    }
+
+    /// Subscribes to `topic` in-process with `options`.
+    ///
+    /// On a durable topic the subscription is gap-free and in message-id
+    /// order: when its queue is full it catches up from the WAL instead of
+    /// missing messages. With [`SubscribeOptions::resume_after`] it first
+    /// delivers the retained messages after that id, then live ones, with no
+    /// gap and no duplicate between them. On an ephemeral topic it behaves
+    /// like [`subscribe`](Self::subscribe) (there is no history).
+    ///
+    /// # Errors
+    ///
+    /// As [`subscribe`](Self::subscribe).
+    pub async fn subscribe_with(
+        &self,
+        topic: TopicName,
+        options: SubscribeOptions,
+    ) -> Result<LocalSubscription, BrokerError> {
+        self.subscribe_mode(topic, SubscribeMode::Ordered, options.resume_after)
+            .await
+    }
+
+    async fn subscribe_mode(
+        &self,
+        topic: TopicName,
+        mode: SubscribeMode,
+        resume_after: Option<MessageId>,
+    ) -> Result<LocalSubscription, BrokerError> {
         if self.cancel.is_cancelled() {
             return Err(BrokerError::ShutDown);
         }
-        let subscription = self.registry.subscribe(&topic).await?;
+        let subscription = self.registry.subscribe(&topic, mode).await?;
         crate::metrics::subscription_opened(topic.as_str());
+        let id = subscription.id;
+        let class = subscription.class;
+        let cursor = Cursor::new(
+            subscription,
+            Arc::clone(&self.registry),
+            topic.clone(),
+            resume_after,
+        );
         Ok(LocalSubscription {
             topic,
-            id: subscription.id,
-            class: subscription.class,
-            receiver: subscription.receiver,
+            id,
+            class,
+            cursor,
+            end: None,
             registry: Arc::clone(&self.registry),
             cancel: self.cancel.clone(),
             metric_label: Uuid::new_v4(),
         })
+    }
+
+    /// Creates `topic` now rather than on first use (or loads it if it exists
+    /// on disk), with the class the delivery-class policy assigns, and returns
+    /// its state. A durable topic's WAL is opened.
+    ///
+    /// # Errors
+    ///
+    /// [`BrokerError::ShutDown`]; [`BrokerError::Wal`] if a durable topic's
+    /// log cannot be opened.
+    pub async fn create_topic(&self, topic: &TopicName) -> Result<TopicInfo, BrokerError> {
+        if self.cancel.is_cancelled() {
+            return Err(BrokerError::ShutDown);
+        }
+        let info = self.registry.create_topic(topic).await?;
+        crate::metrics::topic_lifecycle("created");
+        Ok(info)
+    }
+
+    /// Closes `topic`: later publishes (network and in-process) are refused
+    /// with `TOPIC_CLOSED` / [`BrokerError::TopicClosed`], and every
+    /// subscription ends with `reason` after delivering what was already
+    /// queued. Request-scoped network subscribers receive a
+    /// `SUBSCRIPTION_END` frame; other network subscribers see their delivery
+    /// stream end.
+    ///
+    /// A durable topic keeps its history — subscribing with a resume point
+    /// still delivers it, then ends — and stays closed across restarts (a
+    /// `CLOSED` marker in its WAL directory). Closing an unknown topic creates
+    /// it closed. Idempotent: the first reason is kept.
+    ///
+    /// # Errors
+    ///
+    /// [`BrokerError::ShutDown`]; [`BrokerError::Wal`] if the marker cannot
+    /// be written.
+    pub async fn close_topic(&self, topic: &TopicName, reason: &str) -> Result<(), BrokerError> {
+        if self.cancel.is_cancelled() {
+            return Err(BrokerError::ShutDown);
+        }
+        self.registry.close_topic(topic, reason).await?;
+        crate::metrics::topic_lifecycle("closed");
+        Ok(())
+    }
+
+    /// Deletes `topic`: every subscription ends (`TOPIC_DELETED`), the topic
+    /// is dropped from memory and its WAL directory — segments and markers —
+    /// is removed. The name may be used again as a new, empty topic; ids of
+    /// the deleted history are never issued again. Returns `false` when there
+    /// was nothing to delete.
+    ///
+    /// # Errors
+    ///
+    /// [`BrokerError::ShutDown`]; [`BrokerError::Wal`] if the files cannot be
+    /// removed.
+    pub async fn delete_topic(&self, topic: &TopicName) -> Result<bool, BrokerError> {
+        if self.cancel.is_cancelled() {
+            return Err(BrokerError::ShutDown);
+        }
+        let deleted = self.registry.delete_topic(topic).await?;
+        if deleted {
+            crate::metrics::topic_lifecycle("deleted");
+        }
+        Ok(deleted)
+    }
+
+    /// Unloads an idle `topic` (no subscribers): frees its memory and closes
+    /// its WAL file without changing anything on disk; the next use loads it
+    /// again. Use it to bound memory and open files when many topics are
+    /// touched once and then go quiet. Returns `false` if the topic is not
+    /// loaded, has subscribers, or is a closed ephemeral topic.
+    pub async fn release_topic(&self, topic: &TopicName) -> bool {
+        let released = self.registry.release_topic(topic).await;
+        if released {
+            crate::metrics::topic_lifecycle("released");
+        }
+        released
+    }
+
+    /// Returns `topic`'s state if the broker holds it in memory, without
+    /// loading or creating it.
+    pub async fn topic_info(&self, topic: &TopicName) -> Option<TopicInfo> {
+        self.registry.topic_info(topic).await
     }
 
     /// Returns `topic`'s delivery class without creating the topic.
@@ -182,17 +316,18 @@ impl BrokerHandle {
     }
 }
 
-/// An in-process subscription created by [`BrokerHandle::subscribe`].
+/// An in-process subscription created by [`BrokerHandle::subscribe`] or
+/// [`BrokerHandle::subscribe_with`].
 ///
-/// Messages queue in the same bounded, priority-ordered queue a network
-/// subscriber has (drop-oldest for ephemeral topics; for durable topics a full
-/// queue misses new messages), so a subscription that is not drained never
-/// blocks publishers. Dropping it unsubscribes.
+/// Messages queue in the same bounded queue a network subscriber has, so a
+/// subscription that is not drained never blocks publishers. Dropping it
+/// unsubscribes.
 pub struct LocalSubscription {
     topic: TopicName,
     id: SubscriberId,
     class: DeliveryClass,
-    receiver: SubscriberReceiver,
+    cursor: Cursor,
+    end: Option<SubscriptionEnd>,
     registry: Arc<Registry>,
     cancel: CancellationToken,
     /// Labels this subscriber in `messages_delivered_total`.
@@ -219,16 +354,36 @@ impl LocalSubscription {
         self.class
     }
 
-    /// Waits for the next message, highest priority first. Returns `None` once
-    /// the broker shuts down. Cancel-safe.
+    /// Waits for the next message. Returns `None` once the broker shuts down
+    /// or ends the subscription — see [`end_reason`](Self::end_reason). Every
+    /// message queued before an end is returned first. Cancel-safe.
     pub async fn recv(&mut self) -> Option<Message> {
-        let message = tokio::select! {
+        if self.end.is_some() {
+            return None;
+        }
+        let next = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => return None,
-            message = self.receiver.recv() => message?,
+            next = self.cursor.next() => next,
         };
-        crate::metrics::message_delivered(self.topic.as_str(), self.metric_label);
-        Some(Arc::try_unwrap(message).unwrap_or_else(|shared| (*shared).clone()))
+        match next {
+            Next::Message(message) => {
+                crate::metrics::message_delivered(self.topic.as_str(), self.metric_label);
+                Some(Arc::try_unwrap(message).unwrap_or_else(|shared| (*shared).clone()))
+            }
+            Next::End(end) => {
+                self.end = end;
+                None
+            }
+        }
+    }
+
+    /// Why the broker ended this subscription, once [`recv`](Self::recv) has
+    /// returned `None` because of it: the topic was closed or deleted, or a
+    /// resumed subscription's history could not be read. `None` while the
+    /// subscription is live, and after a shutdown.
+    pub fn end_reason(&self) -> Option<&SubscriptionEnd> {
+        self.end.as_ref()
     }
 }
 

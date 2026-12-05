@@ -23,6 +23,8 @@
 //! | `auth_failures_total` | counter | `reason` (`timeout`, `protocol`, `rejected`) |
 //! | `authorization_denials_total` | counter | `operation` (`subscribe`, `publish`, `replay`) |
 //! | `messages_dropped_total` | counter | `topic`, `class` (`durable`, `ephemeral`) |
+//! | `subscription_catch_ups_total` | counter | — |
+//! | `topic_lifecycle_total` | counter | `action` (`created`, `closed`, `deleted`, `released`) |
 //!
 //! `wal_append_duration_seconds` and `wal_segment_count` are emitted by the
 //! `quicmq-wal` crate; the rest are emitted here.
@@ -93,6 +95,18 @@ pub fn messages_dropped(topic: &str, class: crate::delivery::DeliveryClass, coun
         "class" => class.as_str(),
     )
     .increment(count);
+}
+
+/// Records an ordered subscription whose queue overflowed starting a catch-up
+/// from the WAL (no message is lost; the reader re-reads them from the log).
+pub fn subscription_caught_up() {
+    metrics::counter!("subscription_catch_ups_total").increment(1);
+}
+
+/// Records a topic lifecycle `action`: `created` (explicitly),
+/// `closed`, `deleted` or `released`.
+pub fn topic_lifecycle(action: &'static str) {
+    metrics::counter!("topic_lifecycle_total", "action" => action).increment(1);
 }
 
 /// Records a hook denying `operation` (`subscribe`, `publish` or `replay`).
